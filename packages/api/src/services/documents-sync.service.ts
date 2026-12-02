@@ -139,9 +139,16 @@ function toNumber(value: unknown): number {
   return Number.isFinite(num) ? num : 0;
 }
 
-/** Ρυθμίσεις API: center config πρώτα, μετά env (για ΜΙΚΡΟΑΝΑΛΥΣΗ) */
-export function resolveDocumentsConfig(center: ReferenceCenter): DocumentsConfig {
-  const cfg = (center.config || {}) as Record<string, any>;
+/**
+ * Ρυθμίσεις API: center config πρώτα, μετά env (για ΜΙΚΡΟΑΝΑΛΥΣΗ).
+ * Ο `documentsCode` μπορεί να οριστεί **ανά χρήστη** — αν δοθεί userId,
+ * το override του χρήστη υπερισχύει.
+ */
+export function resolveDocumentsConfig(
+  center: ReferenceCenter,
+  override?: Record<string, any> | null
+): DocumentsConfig {
+  const cfg = { ...(center.config || {}), ...(override || {}) } as Record<string, any>;
   const isDefaultCenter = center.id === DEFAULT_CENTER_ID;
 
   return {
@@ -164,9 +171,25 @@ export function resolveDocumentsConfig(center: ReferenceCenter): DocumentsConfig
 }
 
 /** Είναι ρυθμισμένο το Documents API για το κέντρο; */
-export function isDocumentsApiConfigured(center: ReferenceCenter): boolean {
-  const cfg = resolveDocumentsConfig(center);
+export function isDocumentsApiConfigured(
+  center: ReferenceCenter,
+  override?: Record<string, any> | null
+): boolean {
+  const cfg = resolveDocumentsConfig(center, override);
   return Boolean(cfg.url && cfg.username && cfg.password && cfg.code);
+}
+
+/** Ρυθμίσεις κέντρου για συγκεκριμένο χρήστη (κοινές + override) */
+export async function resolveCenterForUser(
+  centerId: string,
+  userId?: string | null
+): Promise<{ center: ReferenceCenter; override: Record<string, any> | null } | null> {
+  const center = await dbService.getReferenceCenter(centerId);
+  if (!center) return null;
+  if (!userId) return { center, override: null };
+
+  const override = await dbService.getUserReferenceCenterConfig(userId, centerId).catch(() => null);
+  return { center, override: override && Object.keys(override).length > 0 ? override : null };
 }
 
 async function fetchDocuments(
@@ -320,14 +343,24 @@ function buildNotes(center: ReferenceCenter, doc: EmporikoDocument): string {
  */
 export async function syncCenterDocuments(
   centerId: string = DEFAULT_CENTER_ID,
-  options: { monthsBack?: number; timeoutMs?: number } = {}
+  options: { monthsBack?: number; timeoutMs?: number; userId?: string } = {}
 ): Promise<DocumentsSyncResult> {
-  const center = await dbService.getReferenceCenter(centerId);
-  if (!center) {
+  const resolved = await resolveCenterForUser(centerId, options.userId);
+  if (!resolved) {
     throw new DocumentsSyncError('CENTER_NOT_FOUND', 'Το κέντρο αναφοράς δεν βρέθηκε');
   }
 
-  const cfg = resolveDocumentsConfig(center);
+  const { center, override } = resolved;
+
+  // Με userId, το κέντρο πρέπει να έχει οριστεί για τον συγκεκριμένο χρήστη.
+  if (options.userId && !override) {
+    throw new DocumentsSyncError(
+      'CENTER_NOT_CONFIGURED',
+      `Δεν έχει οριστεί το κέντρο «${center.name}» για τον χρήστη — ρυθμίστε το από την κονσόλα διαχείρισης`
+    );
+  }
+
+  const cfg = resolveDocumentsConfig(center, override);
   if (!cfg.url || !cfg.username || !cfg.password || !cfg.code) {
     throw new DocumentsSyncError(
       'DOCUMENTS_NOT_CONFIGURED',

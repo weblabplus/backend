@@ -262,6 +262,17 @@ VALUES (
 )
 ON CONFLICT (id) DO NOTHING;
 
+-- Ρυθμίσεις κέντρου ανά χρήστη (SENDERCODE, PASSWORD, barcode κ.λπ.).
+-- Οι διευθύνσεις (κλήσεις/αποτελέσματα/οφειλές) και τα credentials οφειλών
+-- παραμένουν κοινά στο reference_centers.config.
+CREATE TABLE IF NOT EXISTS user_reference_centers (
+  user_id     UUID NOT NULL,
+  center_id   TEXT NOT NULL REFERENCES reference_centers(id) ON DELETE CASCADE,
+  config      JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at  TIMESTAMPTZ,
+  PRIMARY KEY (user_id, center_id)
+);
+
 -- ============================================================
 -- Ταμείο — οφειλές προς κέντρα αναφοράς / φορείς και απαιτήσεις
 -- από ασθενείς. Κάθε γραμμή είναι μια κίνηση (υποχρέωση ή απαίτηση)

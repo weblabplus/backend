@@ -45,6 +45,34 @@ export interface SendOrderInput {
   doctorId?: string;
 }
 
+/**
+ * Κέντρο με τις ρυθμίσεις του χρήστη.
+ *
+ * Οι ρυθμίσεις κέντρου είναι **ανά χρήστη**: αν δοθεί `userId` και ο χρήστης δεν έχει
+ * ορίσει κέντρο (καμία ρύθμιση), επιστρέφεται `null` — δηλαδή «δεν έχει οριστεί κέντρο».
+ * Οι διευθύνσεις/credentials οφειλών παραμένουν κοινά (συμπληρώνονται από το κέντρο).
+ */
+export async function getCenterForUser(
+  centerId: string,
+  userId?: string | null
+): Promise<ReferenceCenter | null> {
+  const center = await dbService.getReferenceCenter(centerId);
+  if (!center) return null;
+
+  if (!userId) {
+    // Χωρίς χρήστη (system contexts) → κοινές ρυθμίσεις.
+    return center;
+  }
+
+  const override = await dbService.getUserReferenceCenterConfig(userId, centerId).catch(() => null);
+  if (!override || Object.keys(override).length === 0) return null;
+
+  return {
+    ...center,
+    config: { ...center.config, ...override },
+  };
+}
+
 export interface SendOrderOutcome {
   centerId: string;
   centerName: string;
@@ -428,9 +456,12 @@ const SENT_ORDERS_KEY = 'referenceOrders';
 export async function sendReferralToCenter(
   input: SendOrderInput
 ): Promise<SendOrderOutcome> {
-  const center = await dbService.getReferenceCenter(input.centerId);
+  const center = await getCenterForUser(input.centerId, input.doctorId);
   if (!center) {
-    throw new ReferenceCenterError('Το κέντρο αναφοράς δεν βρέθηκε', 'CENTER_NOT_FOUND');
+    throw new ReferenceCenterError(
+      'Δεν έχετε ορισμένο κέντρο αναφοράς — ζητήστε από τον διαχειριστή να ρυθμίσει το κέντρο για τον λογαριασμό σας',
+      'CENTER_NOT_CONFIGURED'
+    );
   }
   if (!center.active) {
     throw new ReferenceCenterError('Το κέντρο αναφοράς είναι ανενεργό', 'CENTER_INACTIVE');
@@ -809,11 +840,11 @@ export async function fetchResultsFromCenter(
   centerId: string,
   referralId: string
 ): Promise<FetchCenterResultsOutcome> {
-  const center = await dbService.getReferenceCenter(centerId);
-  if (!center) throw new ReferenceCenterError('Το κέντρο αναφοράς δεν βρέθηκε', 'CENTER_NOT_FOUND');
-
   const referral = await dbService.getReferral(referralId);
   if (!referral) throw new ReferenceCenterError('Το παραπεμπτικό δεν βρέθηκε', 'REFERRAL_NOT_FOUND');
+
+  const center = await getCenterForUser(centerId, (referral as any).doctorId);
+  if (!center) throw new ReferenceCenterError('Δεν υπάρχει ορισμένο κέντρο αναφοράς για τον χρήστη', 'CENTER_NOT_CONFIGURED');
 
   const orders: any[] = Array.isArray((referral as any)[SENT_ORDERS_KEY])
     ? (referral as any)[SENT_ORDERS_KEY]
@@ -1026,13 +1057,17 @@ export async function previewCenterSend(
   ambiguous: AmbiguousExam[];
   alreadySent: any[];
 }> {
-  const center = await dbService.getReferenceCenter(centerId);
-  if (!center) {
-    throw new ReferenceCenterError('Το κέντρο αναφοράς δεν βρέθηκε', 'CENTER_NOT_FOUND');
-  }
   const referral = await dbService.getReferral(referralId);
   if (!referral) {
     throw new ReferenceCenterError('Το παραπεμπτικό δεν βρέθηκε', 'REFERRAL_NOT_FOUND');
+  }
+
+  const center = await getCenterForUser(centerId, (referral as any).doctorId);
+  if (!center) {
+    throw new ReferenceCenterError(
+      'Δεν υπάρχει ορισμένο κέντρο αναφοράς για τον χρήστη',
+      'CENTER_NOT_CONFIGURED'
+    );
   }
 
   const exams = await dbService.listExams(referralId);

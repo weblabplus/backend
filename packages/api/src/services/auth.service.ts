@@ -144,12 +144,24 @@ export interface AuthSessionResult {
 /** Επιστρέφει το session από το header Authorization: Bearer <token> */
 export async function getAuthSession(req: Request): Promise<AuthSessionResult | null> {
   if (!authInstance) return null;
-  try {
-    const session = await authInstance.api.getSession({ headers: toWebHeaders(req) });
-    return (session as AuthSessionResult | null) ?? null;
-  } catch {
-    return null;
+
+  // Μία επανάληψη σε προσωρινό σφάλμα (π.χ. cold start της βάσης) ώστε να μη
+  // μεταφράζεται σε «άκυρο token» και να μην αποσυνδέεται ο χρήστης.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const session = await authInstance.api.getSession({ headers: toWebHeaders(req) });
+      return (session as AuthSessionResult | null) ?? null;
+    } catch (err: any) {
+      if (attempt === 0) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        continue;
+      }
+      console.warn('Auth session lookup failed:', err?.message || err);
+      return null;
+    }
   }
+
+  return null;
 }
 
 // ── Admin helpers (χωρίς ενεργό session) ──

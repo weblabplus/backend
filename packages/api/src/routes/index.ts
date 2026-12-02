@@ -48,6 +48,7 @@ import {
   maybeAutoSubmitResults,
   getLabProfile,
   saveLabProfile,
+  labProfileKey,
   resolveLabIdentity,
   describeLabRepoCredentials,
   saveLabRepoApiKey,
@@ -318,8 +319,18 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
         createdAt: new Date().toISOString(),
       };
 
-    // Το bearer plugin επιστρέφει το session token σε αυτό το header
-    const token = headers.get('set-auth-token') || '';
+    // Το bearer plugin επιστρέφει το session token σε αυτό το header.
+    // Fallback στο token του body (raw session token) — και τα δύο είναι έγκυρα.
+    const token = headers.get('set-auth-token') || (response as any).token || '';
+
+    if (!token) {
+      console.warn('Register: δεν εκδόθηκε session token');
+      res.status(500).json({
+        error: 'Δεν εκδόθηκε session token — δοκιμάστε ξανά',
+        code: 'TOKEN_MISSING',
+      });
+      return;
+    }
 
     res.status(201).json({
       user: userProfile,
@@ -358,20 +369,40 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     });
 
     // Προφίλ από τον πίνακα "user" (ρόλος, όνομα)
-    let profile = await dbService.getUserProfileByEmail(email);
+    let profile;
+    try {
+      profile = await dbService.getUserProfileByEmail(email);
 
-    if (!profile) {
-      profile = await dbService.saveUserProfile({
-        uid: response.user.id,
-        id: response.user.id,
-        email: response.user.email,
-        displayName: response.user.name,
-        role: 'doctor',
-        createdAt: new Date().toISOString(),
+      if (!profile) {
+        profile = await dbService.saveUserProfile({
+          uid: response.user.id,
+          id: response.user.id,
+          email: response.user.email,
+          displayName: response.user.name,
+          role: 'doctor',
+          createdAt: new Date().toISOString(),
+        });
+      }
+    } catch (err: any) {
+      console.warn('Login profile lookup failed:', err?.message || err);
+      res.status(503).json({
+        error: 'Προσωρινό σφάλμα βάσης — δοκιμάστε ξανά',
+        code: 'DB_UNAVAILABLE',
       });
+      return;
     }
 
-    const token = headers.get('set-auth-token') || '';
+    // Header του bearer plugin, με fallback στο token του body.
+    const token = headers.get('set-auth-token') || (response as any).token || '';
+
+    if (!token) {
+      console.warn('Login: δεν εκδόθηκε session token');
+      res.status(500).json({
+        error: 'Δεν εκδόθηκε session token — δοκιμάστε ξανά',
+        code: 'TOKEN_MISSING',
+      });
+      return;
+    }
 
     // Άντληση στοιχείων χρήστη από τον φορέα (e-Prescription) σε κάθε είσοδο.
     // Δεν μπλοκάρει/χαλάει το login — τα σφάλματα καταγράφονται στο state.
@@ -415,9 +446,30 @@ app.post('/api/auth/admin/login', async (req: Request, res: Response) => {
       returnHeaders: true,
     });
 
-    issuedToken = headers.get('set-auth-token') || '';
+    issuedToken = headers.get('set-auth-token') || (response as any).token || '';
 
-    const profile = await dbService.getUserProfileByEmail(response.user.email);
+    if (!issuedToken) {
+      console.warn('Admin login: δεν εκδόθηκε session token');
+      res.status(500).json({
+        error: 'Δεν εκδόθηκε session token — δοκιμάστε ξανά',
+        code: 'TOKEN_MISSING',
+      });
+      return;
+    }
+
+    // Αν η ανάγνωση του προφίλ αποτύχει προσωρινά, δεν πρέπει να εμφανιστεί
+    // «λάθος κωδικός» ούτε να σβηστεί το token στον client.
+    let profile;
+    try {
+      profile = await dbService.getUserProfileByEmail(response.user.email);
+    } catch (err: any) {
+      console.warn('Admin login profile lookup failed:', err?.message || err);
+      res.status(503).json({
+        error: 'Προσωρινό σφάλμα βάσης — δοκιμάστε ξανά',
+        code: 'DB_UNAVAILABLE',
+      });
+      return;
+    }
 
     if (!profile || profile.role !== 'admin') {
       // Ακύρωση του session που μόλις δημιουργήθηκε — δεν επιτρέπεται σε μη-admin.
@@ -1115,6 +1167,66 @@ app.post('/api/booking-link/rotate', authMiddleware(), async (req: Request, res:
     res.status(500).json({ error: error.message });
   }
 });
+
+/** Το link online ραντεβού συγκεκριμένου χρήστη (admin) */
+app.get(
+  '/api/admin/users/:uid/booking-link',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const uid = profile.uid;
+      const token = await getOrCreateBookingToken(uid);
+
+      res.json({
+        token,
+        user: {
+          uid: profile.uid,
+          email: profile.email,
+          displayName: profile.displayName,
+        },
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+/** Ανανέωση του link online ραντεβού συγκεκριμένου χρήστη (admin) */
+app.post(
+  '/api/admin/users/:uid/booking-link/rotate',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const uid = profile.uid;
+      const token = await rotateBookingToken(uid);
+
+      console.log(
+        `🔗 [Admin] ${req.user!.email} ανανέωσε το link ραντεβού του χρήστη ${profile.email}`
+      );
+
+      res.json({
+        token,
+        message: 'Το link ανανεώθηκε — το παλιό δεν ισχύει πλέον.',
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
 
 /** Λίστα με τα links όλων των χρηστών (admin) */
 app.get(
@@ -2675,7 +2787,7 @@ app.get('/api/lab-profile', authMiddleware(), async (req: Request, res: Response
   try {
     const userId = req.user!.authUserId || req.user!.uid;
     const [saved, identity, lock] = await Promise.all([
-      getLabProfile(),
+      getLabProfile(userId),
       resolveLabIdentity(userId),
       getActiveRepoLock(),
     ]);
@@ -2715,45 +2827,162 @@ app.delete(
   }
 );
 
-/** PUT /api/lab-profile — αποθήκευση/παράκαμψη στοιχείων εργαστηρίου (admin only) */
-app.put('/api/lab-profile', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
-  try {
-    const { labName, vatNumber, licenseNumber, doctorSpecialty } = req.body || {};
-    const cleanVat = String(vatNumber ?? '').replace(/\D/g, '');
+/** Καθαρισμός/έλεγχος των πεδίων στοιχείων εργαστηρίου από το body */
+function parseLabProfileInput(body: any): { ok: true; profile: LabProfile } | { ok: false; error: string } {
+  const { labName, vatNumber, licenseNumber, doctorSpecialty } = body || {};
+  const cleanVat = String(vatNumber ?? '').replace(/\D/g, '');
 
-    if (cleanVat && cleanVat.length !== 9) {
-      res.status(400).json({ error: 'Το ΑΦΜ πρέπει να έχει 9 ψηφία', code: 'VALIDATION_ERROR' });
-      return;
-    }
+  if (cleanVat && cleanVat.length !== 9) {
+    return { ok: false, error: 'Το ΑΦΜ πρέπει να έχει 9 ψηφία' };
+  }
 
-    if (!String(labName ?? '').trim() && !cleanVat && !String(licenseNumber ?? '').trim()) {
-      res.status(400).json({
-        error: 'Συμπληρώστε τουλάχιστον επωνυμία, ΑΦΜ ή κωδικό εγκατάστασης ΕΟΠΥΥ',
-        code: 'VALIDATION_ERROR',
-      });
-      return;
-    }
+  if (!String(labName ?? '').trim() && !cleanVat && !String(licenseNumber ?? '').trim()) {
+    return {
+      ok: false,
+      error: 'Συμπληρώστε τουλάχιστον επωνυμία, ΑΦΜ ή κωδικό εγκατάστασης ΕΟΠΥΥ',
+    };
+  }
 
-    const profile: LabProfile = {
+  return {
+    ok: true,
+    profile: {
       ...(String(labName ?? '').trim() ? { labName: String(labName).trim() } : {}),
       ...(cleanVat ? { vatNumber: cleanVat } : {}),
       ...(String(licenseNumber ?? '').trim()
         ? { licenseNumber: String(licenseNumber).trim() }
         : {}),
       ...(doctorSpecialty ? { doctorSpecialty: String(doctorSpecialty).trim() } : {}),
-    };
-    await saveLabProfile(profile);
+    },
+  };
+}
+
+/** PUT /api/lab-profile — αποθήκευση στοιχείων εργαστηρίου του ίδιου του χρήστη (admin only) */
+app.put('/api/lab-profile', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const parsed = parseLabProfileInput(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error, code: 'VALIDATION_ERROR' });
+      return;
+    }
 
     const userId = req.user!.authUserId || req.user!.uid;
+    await saveLabProfile(parsed.profile, userId);
+
     res.json({
       message: 'Τα στοιχεία εργαστηρίου αποθηκεύτηκαν',
-      profile,
+      profile: parsed.profile,
       identity: await resolveLabIdentity(userId),
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
 });
+
+// ── Admin: στοιχεία εργαστηρίου ανά χρήστη ──
+// Είναι διαφορετικά για κάθε χρήστη (διαφορετικός φορέας/μονάδα), γι' αυτό
+// ρυθμίζονται ξεχωριστά από την κονσόλα (Χρήστες → Εργαστήριο).
+
+app.get(
+  '/api/admin/users/:uid/lab-profile',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const userId = profile.id || profile.uid;
+      const [saved, identity, lock] = await Promise.all([
+        getLabProfile(userId),
+        resolveLabIdentity(userId),
+        getActiveRepoLock(),
+      ]);
+
+      res.json({
+        user: {
+          uid: profile.uid,
+          id: profile.id,
+          email: profile.email,
+          displayName: profile.displayName,
+          role: profile.role,
+        },
+        profile: saved,
+        identity,
+        credentials: await describeLabRepoCredentials(userId),
+        lock: lock ? { ...lock, remainingMs: lockRemainingMs(lock) } : null,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+app.put(
+  '/api/admin/users/:uid/lab-profile',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const parsed = parseLabProfileInput(req.body);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error, code: 'VALIDATION_ERROR' });
+        return;
+      }
+
+      const userId = profile.id || profile.uid;
+      await saveLabProfile(parsed.profile, userId);
+
+      console.log(
+        `🧪 [Admin] ${req.user!.email} ενημέρωσε τα στοιχεία εργαστηρίου του χρήστη ${profile.email}`
+      );
+
+      res.json({
+        message: 'Τα στοιχεία εργαστηρίου αποθηκεύτηκαν',
+        profile: parsed.profile,
+        identity: await resolveLabIdentity(userId),
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+/** DELETE /api/admin/users/:uid/lab-profile — καθαρισμός των στοιχείων του χρήστη */
+app.delete(
+  '/api/admin/users/:uid/lab-profile',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const userId = profile.id || profile.uid;
+      // Αποθηκεύουμε κενό record ώστε να μη χρησιμοποιείται καμία παράκαμψη.
+      await dbService.setSetting(labProfileKey(userId), '{}');
+
+      res.json({
+        message: 'Τα στοιχεία εργαστηρίου καθαρίστηκαν — χρησιμοποιούνται μόνο του φορέα',
+        profile: null,
+        identity: await resolveLabIdentity(userId),
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
 
 /** GET /api/admin/lab-repo/config — ενεργό Api-Key Lab Data Repository (μασκαρισμένο) */
 app.get(
@@ -3774,17 +4003,264 @@ app.get('/api/exam-parameters/:examCode', authMiddleware(), async (req: Request,
 // REFERENCE CENTERS — αποστολή εξετάσεων σε κέντρο αναφοράς (SLIS)
 // ============================================================
 
-/** GET /api/reference-centers — λίστα κέντρων */
-app.get('/api/reference-centers', authMiddleware(), async (_req: Request, res: Response) => {
+/** GET /api/reference-centers — κέντρα που έχουν οριστεί για τον χρήστη (χωρίς κωδικούς) */
+app.get('/api/reference-centers', authMiddleware(), async (req: Request, res: Response) => {
   try {
-    res.json({ centers: await dbService.listReferenceCenters() });
+    const userId = req.user!.authUserId || req.user!.uid;
+    const [centers, overrides] = await Promise.all([
+      dbService.listReferenceCenters(),
+      dbService.listUserReferenceCenterConfigs(userId),
+    ]);
+
+    // Μόνο όσα έχουν ρυθμιστεί για τον συγκεκριμένο χρήστη.
+    const configured = centers.filter(center => {
+      const override = overrides[center.id];
+      return Boolean(override && Object.keys(override).length > 0);
+    });
+
+    res.json({
+      centers: configured.map(center => {
+        const merged = { ...center.config, ...(overrides[center.id] || {}) };
+        const { password, documentsPassword, resultsToken, ...safeConfig } = merged;
+        return {
+          ...center,
+          config: {
+            ...safeConfig,
+            hasPassword: Boolean(password),
+            hasDocumentsPassword: Boolean(documentsPassword),
+          },
+        };
+      }),
+    });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
 });
 
-/**
- * GET /api/reference-centers/:id/worklist?date=YYYY-MM-DD
+/** GET /api/admin/reference-centers — κοινές ρυθμίσεις κέντρων (κωδικοί μασκαρισμένοι) */
+app.get(
+  '/api/admin/reference-centers',
+  authMiddleware(),
+  requireRole('admin'),
+  async (_req: Request, res: Response) => {
+    try {
+      const centers = await dbService.listReferenceCenters();
+      res.json({
+        centers: centers.map(center => ({
+          id: center.id,
+          name: center.name,
+          url: center.url,
+          active: center.active,
+          protocol: center.protocol,
+          config: {
+            resultsUrl: center.config?.resultsUrl || '',
+            documentsUrl: center.config?.documentsUrl || '',
+            documentsUsername: center.config?.documentsUsername || '',
+            hasDocumentsPassword: Boolean(center.config?.documentsPassword),
+            requestType: center.config?.requestType || '',
+            requiresUser: Boolean(center.config?.requiresUser),
+          },
+        })),
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+/** Ρυθμίσεις κέντρου **ανά χρήστη** (SENDERCODE, PASSWORD, barcode κ.λπ.) */
+const USER_CENTER_KEYS = [
+  'senderCode',
+  'password',
+  'action',
+  'requestor',
+  'username',
+  'documentsCode',
+  'barcodeType',
+  'barcodeWidthMm',
+  'barcodeHeightMm',
+  'barcodeShowText',
+  'barcodeCopies',
+] as const;
+
+app.get(
+  '/api/admin/users/:uid/reference-centers',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const userId = profile.id || profile.uid;
+      const [centers, overrides] = await Promise.all([
+        dbService.listReferenceCenters(),
+        dbService.listUserReferenceCenterConfigs(userId),
+      ]);
+
+      res.json({
+        user: {
+          uid: profile.uid,
+          id: profile.id,
+          email: profile.email,
+          displayName: profile.displayName,
+        },
+        centers: centers.map(center => {
+          const override = overrides[center.id] || {};
+          const merged = { ...center.config, ...override };
+          return {
+            id: center.id,
+            name: center.name,
+            active: center.active,
+            /** Έχει οριστεί το κέντρο για τον συγκεκριμένο χρήστη; */
+            configured: Object.keys(override).length > 0,
+            /** Τι ισχύει τελικά για τον χρήστη (χωρίς τα passwords) */
+            effective: {
+              senderCode: merged.senderCode || '',
+              action: merged.action ?? 1,
+              requestor: merged.requestor || '',
+              username: merged.username || '',
+              hasPassword: Boolean(merged.password),
+              documentsCode: merged.documentsCode || '',
+              barcodeType: merged.barcodeType || 'CODE128',
+              barcodeWidthMm: merged.barcodeWidthMm ?? 50,
+              barcodeHeightMm: merged.barcodeHeightMm ?? 15,
+              barcodeShowText: merged.barcodeShowText !== false,
+              barcodeCopies: merged.barcodeCopies ?? 1,
+            },
+            /** Μόνο ό,τι έχει ορίσει ο admin για τον συγκεκριμένο χρήστη */
+            override: {
+              senderCode: override.senderCode || '',
+              action: override.action ?? null,
+              requestor: override.requestor || '',
+              username: override.username || '',
+              hasPassword: Boolean(override.password),
+              documentsCode: override.documentsCode || '',
+              barcodeType: override.barcodeType || '',
+              barcodeWidthMm: override.barcodeWidthMm ?? null,
+              barcodeHeightMm: override.barcodeHeightMm ?? null,
+              barcodeShowText:
+                override.barcodeShowText === undefined ? null : Boolean(override.barcodeShowText),
+              barcodeCopies: override.barcodeCopies ?? null,
+            },
+            hasOverride: Object.keys(override).length > 0,
+          };
+        }),
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+app.put(
+  '/api/admin/users/:uid/reference-centers/:centerId',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const center = await dbService.getReferenceCenter(req.params.centerId);
+      if (!center) {
+        res.status(404).json({ error: 'Το κέντρο δεν βρέθηκε' });
+        return;
+      }
+
+      const body = req.body || {};
+      const patch: Record<string, any> = {};
+
+      if (typeof body.senderCode === 'string') {
+        const senderCode = body.senderCode.replace(/\D/g, '').slice(0, 4);
+        patch.senderCode = senderCode ? senderCode.padStart(4, '0') : '';
+      }
+      if (typeof body.password === 'string' && body.password.trim()) {
+        patch.password = body.password.trim();
+      }
+      if (body.action !== undefined && body.action !== null && body.action !== '') {
+        patch.action = Number(body.action) || 1;
+      }
+      if (typeof body.requestor === 'string') patch.requestor = body.requestor.trim();
+      if (typeof body.username === 'string') patch.username = body.username.trim();
+      if (typeof body.documentsCode === 'string') {
+        patch.documentsCode = body.documentsCode.trim();
+      }
+      if (typeof body.barcodeType === 'string' && body.barcodeType.trim()) {
+        patch.barcodeType = body.barcodeType.trim();
+      }
+      if (body.barcodeWidthMm !== undefined && body.barcodeWidthMm !== '') {
+        patch.barcodeWidthMm = Math.max(1, Number(body.barcodeWidthMm) || 50);
+      }
+      if (body.barcodeHeightMm !== undefined && body.barcodeHeightMm !== '') {
+        patch.barcodeHeightMm = Math.max(1, Number(body.barcodeHeightMm) || 15);
+      }
+      if (body.barcodeShowText !== undefined) {
+        patch.barcodeShowText = Boolean(body.barcodeShowText);
+      }
+      if (body.barcodeCopies !== undefined && body.barcodeCopies !== '') {
+        patch.barcodeCopies = Math.min(100, Math.max(1, Math.floor(Number(body.barcodeCopies) || 1)));
+      }
+
+      const unknown = Object.keys(patch).filter(
+        key => !USER_CENTER_KEYS.includes(key as (typeof USER_CENTER_KEYS)[number])
+      );
+      if (unknown.length > 0) {
+        res.status(400).json({ error: `Μη έγκυρα πεδία: ${unknown.join(', ')}` });
+        return;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        res.status(400).json({ error: 'Δεν δόθηκαν πεδία προς αποθήκευση', code: 'VALIDATION_ERROR' });
+        return;
+      }
+
+      const userId = profile.id || profile.uid;
+      await dbService.saveUserReferenceCenterConfig(userId, center.id, patch);
+
+      console.log(
+        `🧾 [Admin] ${req.user!.email} ενημέρωσε τις ρυθμίσεις «${center.name}» για τον χρήστη ${profile.email}`
+      );
+
+      res.json({ message: 'Οι ρυθμίσεις του κέντρου αποθηκεύτηκαν', centerId: center.id });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+app.delete(
+  '/api/admin/users/:uid/reference-centers/:centerId',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const userId = profile.id || profile.uid;
+      await dbService.deleteUserReferenceCenterConfig(userId, req.params.centerId);
+
+      res.json({
+        message: 'Η ρύθμιση του κέντρου καταργήθηκε για τον χρήστη',
+        configured: false,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+/** GET /api/reference-centers/:id/worklist?date=YYYY-MM-DD
  * Λίστα εργασίας: παραπεμπτικά & εξετάσεις που στάλθηκαν στο κέντρο τη συγκεκριμένη ημέρα.
  */
 app.get(
@@ -3906,7 +4382,7 @@ app.get(
   }
 );
 
-/** PUT /api/reference-centers/:id — ενημέρωση κέντρου (admin) */
+/** PUT /api/reference-centers/:id — κοινές ρυθμίσεις κέντρου (admin) */
 app.put(
   '/api/reference-centers/:id',
   authMiddleware(),
@@ -3923,12 +4399,30 @@ app.put(
         res.status(400).json({ error: 'Απαιτείται διεύθυνση (URL)', code: 'VALIDATION_ERROR' });
         return;
       }
+
+      // Οι ρυθμίσεις ανά χρήστη (senderCode/password/documentsCode/barcode) δεν γράφονται εδώ.
+      const GLOBAL_KEYS = [
+        'requestType',
+        'requiresUser',
+        'resultsUrl',
+        'resultsToken',
+        'documentsUrl',
+        'documentsUsername',
+        'documentsPassword',
+      ];
+      const globalPatch: Record<string, any> = {};
+      if (config && typeof config === 'object') {
+        for (const key of GLOBAL_KEYS) {
+          if (config[key] !== undefined) globalPatch[key] = config[key];
+        }
+      }
+
       const saved = await dbService.saveReferenceCenter({
         ...existing,
         ...(name !== undefined ? { name: String(name).trim() } : {}),
         ...(url !== undefined ? { url: String(url).trim() } : {}),
         ...(active !== undefined ? { active: Boolean(active) } : {}),
-        ...(config !== undefined ? { config: { ...existing.config, ...config } } : {}),
+        ...(config !== undefined ? { config: { ...existing.config, ...globalPatch } } : {}),
       });
       res.json({ message: 'Το κέντρο αναφοράς αποθηκεύτηκε', center: saved });
     } catch (error: any) {
@@ -3961,7 +4455,12 @@ app.get('/api/referrals/:id/reference-center/preview', authMiddleware(), async (
     res.json(await previewCenterSend(centerId, req.params.id, examIds, choices));
   } catch (error: any) {
     const code = error?.code as string | undefined;
-    const status = code === 'CENTER_NOT_FOUND' || code === 'REFERRAL_NOT_FOUND' ? 404 : 500;
+    const status =
+      code === 'CENTER_NOT_FOUND' || code === 'REFERRAL_NOT_FOUND'
+        ? 404
+        : code === 'CENTER_NOT_CONFIGURED'
+        ? 400
+        : 500;
     res.status(status).json({ error: error?.message || 'Σφάλμα προεπισκόπησης', code });
   }
 });
@@ -4007,7 +4506,8 @@ app.post('/api/referrals/:id/reference-center/send', authMiddleware(), async (re
           code === 'NO_SENDER_CODE' ||
           code === 'NO_TESTS' ||
           code === 'AMBIGUOUS_MAPPING' ||
-          code === 'PATIENT_NOT_FOUND'
+          code === 'PATIENT_NOT_FOUND' ||
+          code === 'CENTER_NOT_CONFIGURED'
         ? 422
         : 502;
     res.status(status).json({
@@ -4032,7 +4532,7 @@ app.post('/api/referrals/:id/reference-center/fetch-results', authMiddleware(), 
     const status =
       code === 'CENTER_NOT_FOUND' || code === 'REFERRAL_NOT_FOUND'
         ? 404
-        : code === 'NO_SENT_ORDER' || code === 'NO_RESULTS_URL'
+        : code === 'NO_SENT_ORDER' || code === 'NO_RESULTS_URL' || code === 'CENTER_NOT_CONFIGURED'
         ? 422
         : 502;
     res.status(status).json({
@@ -4719,7 +5219,13 @@ app.post('/api/finance/sync', authMiddleware(), async (req: Request, res: Respon
     const results: any[] = [];
     for (const center of targets) {
       try {
-        results.push(await syncCenterDocuments(center.id, { monthsBack, timeoutMs }));
+        results.push(
+          await syncCenterDocuments(center.id, {
+            monthsBack,
+            timeoutMs,
+            userId: req.user!.authUserId || req.user!.uid,
+          })
+        );
       } catch (err: any) {
         results.push({
           centerId: center.id,

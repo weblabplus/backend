@@ -38,41 +38,58 @@ export function authMiddleware(optional: boolean = false) {
       return;
     }
 
+    let session: Awaited<ReturnType<typeof getAuthSession>> = null;
+
     try {
-      const session = await getAuthSession(req);
+      session = await getAuthSession(req);
+    } catch (err: any) {
+      // Σφάλμα κατά την επαλήθευση (π.χ. προσωρινή αστοχία βάσης) — δεν είναι 401.
+      console.warn('Auth session check failed:', err?.message || err);
+      if (optional) return next();
+      res.status(503).json({
+        error: 'Προσωρινό σφάλμα ελέγχου συνεδρίας — δοκιμάστε ξανά',
+        code: 'AUTH_UNAVAILABLE',
+      });
+      return;
+    }
 
-      if (!session) {
-        if (optional) {
-          return next();
-        }
-        res.status(401).json({
-          error: 'Μη έγκυρο ή ληγμένο token αυθεντικοποίησης',
-          code: 'AUTH_INVALID',
-        });
-        return;
-      }
-
-      const profile = await dbService.getUserProfileByEmail(session.user.email);
-
-      req.user = {
-        uid: profile?.uid || session.user.id,
-        authUserId: profile?.id || session.user.id,
-        email: session.user.email,
-        role: profile?.role || 'doctor',
-        displayName: profile?.displayName || session.user.name,
-        sessionToken: session.session.token,
-      };
-
-      next();
-    } catch {
+    if (!session) {
       if (optional) {
         return next();
       }
       res.status(401).json({
-        error: 'Μη έγκυρο token αυθεντικοποίησης',
+        error: 'Μη έγκυρο ή ληγμένο token αυθεντικοποίησης',
         code: 'AUTH_INVALID',
       });
+      return;
     }
+
+    // Το προφίλ διαβάζεται από τη βάση. Αν αποτύχει (cold start / προσωρινό
+    // σφάλμα), ΔΕΝ πρέπει να απαντήσουμε 401: ο client θα έσβηνε το token.
+    let profile: Awaited<ReturnType<typeof dbService.getUserProfileByEmail>> = null;
+
+    try {
+      profile = await dbService.getUserProfileByEmail(session.user.email);
+    } catch (err: any) {
+      console.warn('Profile lookup failed (auth):', err?.message || err);
+      if (optional) return next();
+      res.status(503).json({
+        error: 'Προσωρινό σφάλμα βάσης — δοκιμάστε ξανά',
+        code: 'DB_UNAVAILABLE',
+      });
+      return;
+    }
+
+    req.user = {
+      uid: profile?.uid || session.user.id,
+      authUserId: profile?.id || session.user.id,
+      email: session.user.email,
+      role: profile?.role || 'doctor',
+      displayName: profile?.displayName || session.user.name,
+      sessionToken: session.session.token,
+    };
+
+    next();
   };
 }
 

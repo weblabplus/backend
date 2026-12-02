@@ -1,4 +1,4 @@
-﻿// ============================================================
+// ============================================================
 // PostgreSQL Database Service
 // Αντικαθιστά το Firestore CRUD με Neon PostgreSQL.
 // Το Better Auth (πίνακας "user") είναι η μοναδική πηγή χρηστών.
@@ -1286,6 +1286,60 @@ export class DbService {
     );
     return center;
   }
+
+  // ── Ρυθμίσεις κέντρου ανά χρήστη (user_reference_centers) ──
+
+  async getUserReferenceCenterConfig(
+    userId: string,
+    centerId: string
+  ): Promise<Record<string, any> | null> {
+    if (!this.pool) return null;
+    const res = await this.pool.query(
+      'SELECT config FROM user_reference_centers WHERE user_id = $1 AND center_id = $2',
+      [userId, centerId]
+    );
+    if (res.rows.length === 0) return null;
+    return res.rows[0].config || {};
+  }
+
+  async listUserReferenceCenterConfigs(
+    userId: string
+  ): Promise<Record<string, Record<string, any>>> {
+    if (!this.pool) return {};
+    const res = await this.pool.query(
+      'SELECT center_id, config FROM user_reference_centers WHERE user_id = $1',
+      [userId]
+    );
+    const out: Record<string, Record<string, any>> = {};
+    for (const row of res.rows) out[String(row.center_id)] = row.config || {};
+    return out;
+  }
+
+  async saveUserReferenceCenterConfig(
+    userId: string,
+    centerId: string,
+    config: Record<string, any>
+  ): Promise<void> {
+    if (!this.pool) return;
+    await this.pool.query(
+      `INSERT INTO user_reference_centers (user_id, center_id, config, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (user_id, center_id) DO UPDATE SET
+         config = user_reference_centers.config || EXCLUDED.config,
+         updated_at = NOW()`,
+      [userId, centerId, JSON.stringify(config || {})]
+    );
+  }
+
+  async deleteUserReferenceCenterConfig(userId: string, centerId: string): Promise<void> {
+    if (!this.pool) return;
+    await this.pool.query(
+      'DELETE FROM user_reference_centers WHERE user_id = $1 AND center_id = $2',
+      [userId, centerId]
+    );
+  }
+
+
 
   /**
    * Εύρεση SLIS test codes από LOINC μέσω του πίνακα `exam_micro`.

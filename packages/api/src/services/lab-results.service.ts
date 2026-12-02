@@ -40,6 +40,7 @@ export interface LabIdentity {
   healthCareUnitId?: string;
 }
 
+/** @deprecated Χρησιμοποιήστε `labProfileKey(userId)` — τα στοιχεία είναι πλέον ανά χρήστη. */
 export const LAB_PROFILE_KEY = 'LAB_PROFILE';
 
 // ── Cooldown λόγω acct_locked ──
@@ -546,8 +547,20 @@ export async function postLabResults(
 
 // ── Ρυθμίσεις εργαστηρίου ──
 
-export async function getLabProfile(): Promise<LabProfile | null> {
-  const raw = await dbService.getSetting(LAB_PROFILE_KEY);
+/** Legacy global key (πριν γίνουν per-user) */
+export const LAB_PROFILE_SETTING_KEY = 'LAB_PROFILE';
+
+/** Κλειδί αποθήκευσης στοιχείων εργαστηρίου για συγκεκριμένο χρήστη */
+export function labProfileKey(userId?: string | null): string {
+  return userId ? `${LAB_PROFILE_SETTING_KEY}:${userId}` : LAB_PROFILE_SETTING_KEY;
+}
+
+/**
+ * Στοιχεία εργαστηρίου. Είναι **ανά χρήστη** (κάθε φορέας/μονάδα έχει δικά του).
+ * Χωρίς `userId` επιστρέφεται το παλιό global record (backward compatibility).
+ */
+export async function getLabProfile(userId?: string): Promise<LabProfile | null> {
+  const raw = await dbService.getSetting(labProfileKey(userId)).catch(() => null);
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);
@@ -558,8 +571,8 @@ export async function getLabProfile(): Promise<LabProfile | null> {
   }
 }
 
-export async function saveLabProfile(profile: LabProfile): Promise<void> {
-  await dbService.setSetting(LAB_PROFILE_KEY, JSON.stringify(profile));
+export async function saveLabProfile(profile: LabProfile, userId?: string): Promise<void> {
+  await dbService.setSetting(labProfileKey(userId), JSON.stringify(profile));
 }
 
 /**
@@ -572,7 +585,7 @@ export async function saveLabProfile(profile: LabProfile): Promise<void> {
 export async function resolveLabIdentity(userId: string): Promise<LabIdentity | null> {
   const [state, saved] = await Promise.all([
     dbService.getEfulfillmentState(userId),
-    getLabProfile(),
+    getLabProfile(userId),
   ]);
 
   const profile = state.profile;
@@ -610,7 +623,7 @@ export interface SubmitResultsOutcome {
 async function resolveDoctor(userId: string): Promise<BuildContext['doctor']> {
   const state = await dbService.getEfulfillmentState(userId);
   const profile = state.profile;
-  const saved = await getLabProfile();
+  const saved = await getLabProfile(userId);
 
   const amka = digits(profile?.amka);
   const firstName = profile?.firstName?.trim();
