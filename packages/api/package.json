@@ -10,6 +10,7 @@
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
     "start": "node dist/server.js",
     "test": "jest",
+    "admin:create": "ts-node --transpile-only scripts/create-admin.ts",
     "clean": "rimraf dist *.tsbuildinfo"
   },
   "dependencies": {
@@ -24,7 +25,8 @@
     "dotenv": "^17.4.2",
     "express": "^4.19.0",
     "multer": "^1.4.5-lts.1",
-    "pg": "^8.22.0"
+    "pg": "^8.22.0",
+    "stripe": "^23.2.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

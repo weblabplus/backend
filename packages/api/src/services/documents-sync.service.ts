@@ -21,6 +21,8 @@ const SYNC_MONTHS_BACK = 6;
 const SYNC_CHUNK_MONTHS = 6;
 /** Ασφάλεια: έως 60 τμήματα (30 έτη) */
 const MAX_SYNC_WINDOWS = 60;
+/** Μετά από τόσες συνεχόμενες αποτυχίες σταματάμε τον συγχρονισμό */
+const MAX_CONSECUTIVE_FAILURES = 2;
 /** Πλήθος κινήσεων ανά μαζική εγγραφή */
 const SYNC_WRITE_BATCH = 200;
 
@@ -101,12 +103,21 @@ interface DocumentsConfig {
 
 export class DocumentsSyncError extends Error {
   code: string;
+  /** HTTP status του Documents API (όταν το σφάλμα προέρχεται από την κλήση) */
+  status?: number;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, status?: number) {
     super(message);
     this.name = 'DocumentsSyncError';
     this.code = code;
+    this.status = status;
   }
+}
+
+/** Σφάλμα στην πλευρά του κέντρου (5xx) — οι επαναλήψεις δεν βοηθούν */
+export function isProviderSideError(err: unknown): boolean {
+  const status = (err as DocumentsSyncError | undefined)?.status;
+  return typeof status === 'number' && status >= 500;
 }
 
 function isoDate(value: Date): string {
@@ -129,7 +140,7 @@ function toNumber(value: unknown): number {
 }
 
 /** Ρυθμίσεις API: center config πρώτα, μετά env (για ΜΙΚΡΟΑΝΑΛΥΣΗ) */
-function resolveDocumentsConfig(center: ReferenceCenter): DocumentsConfig {
+export function resolveDocumentsConfig(center: ReferenceCenter): DocumentsConfig {
   const cfg = (center.config || {}) as Record<string, any>;
   const isDefaultCenter = center.id === DEFAULT_CENTER_ID;
 
@@ -195,7 +206,8 @@ async function fetchDocuments(
       }
       throw new DocumentsSyncError(
         `HTTP_${res.status}`,
-        `Το Documents API του «${center.name}» απάντησε με HTTP ${res.status}: ${detail}`
+        `Το Documents API του «${center.name}» απάντησε με HTTP ${res.status}: ${detail}`,
+        res.status
       );
     }
 
@@ -221,11 +233,20 @@ async function fetchDocuments(
     if (err instanceof DocumentsSyncError) throw err;
 
     const aborted = err?.name === 'AbortError';
+    if (aborted) {
+      throw new DocumentsSyncError(
+        'TIMEOUT',
+        `Το Documents API του «${center.name}» δεν απάντησε εντός ${timeout / 1000}s — ` +
+          `δοκιμάστε ξανά αργότερα.`
+      );
+    }
+
+    const causeCode = err?.cause?.code || err?.code;
+    const detail = causeCode ? `${causeCode}` : err?.message || String(err);
     throw new DocumentsSyncError(
-      aborted ? 'TIMEOUT' : 'NETWORK',
-      aborted
-        ? `Το Documents API του «${center.name}» δεν απάντησε εντός ${timeout / 1000}s`
-        : `Σφάλμα δικτύου (${center.name}): ${err?.message || err}`
+      'NETWORK',
+      `Δεν ήταν δυνατή η σύνδεση με το Documents API του «${center.name}» (${detail}). ` +
+        `Ελέγξτε ότι η υπηρεσία του κέντρου είναι διαθέσιμη και ότι η διεύθυνση στις Ρυθμίσεις είναι σωστή.`
     );
   } finally {
     clearTimeout(timer);
@@ -328,11 +349,25 @@ export async function syncCenterDocuments(
   const fetchErrors: string[] = [];
 
   if (months <= SYNC_CHUNK_MONTHS) {
-    documents.push(...(await fetchDocuments(center, cfg, from, to, options.timeoutMs)));
+    try {
+      documents.push(...(await fetchDocuments(center, cfg, from, to, options.timeoutMs)));
+    } catch (err: any) {
+      if (isProviderSideError(err)) {
+        throw new DocumentsSyncError(
+          'PROVIDER_ERROR',
+          `Το Documents API του «${center.name}» επιστρέφει σφάλμα διακομιστή ` +
+            `(${err?.code || 'HTTP 5xx'}). Το πρόβλημα είναι στην πλευρά του κέντρου — ` +
+            `δοκιμάστε ξανά αργότερα.`,
+          err?.status
+        );
+      }
+      throw err;
+    }
   } else {
     const overallStart = monthsBack(months);
     let windowEnd = new Date();
     let windows = 0;
+    let consecutiveFailures = 0;
 
     while (windows < MAX_SYNC_WINDOWS) {
       const windowStartRaw = monthsBack(SYNC_CHUNK_MONTHS, windowEnd);
@@ -342,9 +377,29 @@ export async function syncCenterDocuments(
 
       try {
         documents.push(...(await fetchDocuments(center, cfg, chunkFrom, chunkTo, options.timeoutMs)));
+        consecutiveFailures = 0;
       } catch (err: any) {
         // Μία αποτυχία δεν ακυρώνει ολόκληρο το ιστορικό
         fetchErrors.push(`${chunkFrom} → ${chunkTo}: ${err?.message || err}`);
+        consecutiveFailures++;
+
+        // Σφάλμα στην πλευρά του κέντρου (5xx) ή επαναλαμβανόμενες αποτυχίες:
+        // σταματάμε αμέσως αντί να κάνουμε 60 άχρηστες κλήσεις.
+        const providerDown = isProviderSideError(err);
+        if (providerDown || consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          if (documents.length === 0) {
+            throw new DocumentsSyncError(
+              providerDown ? 'PROVIDER_ERROR' : (err?.code || 'FETCH_FAILED'),
+              providerDown
+                ? `Το Documents API του «${center.name}» επιστρέφει σφάλμα διακομιστή ` +
+                  `(${err?.code || 'HTTP 5xx'}). Το πρόβλημα είναι στην πλευρά του κέντρου — ` +
+                  `δοκιμάστε ξανά αργότερα.`
+                : err?.message || String(err),
+              providerDown ? err?.status : undefined
+            );
+          }
+          break;
+        }
       }
 
       windows++;
@@ -355,7 +410,7 @@ export async function syncCenterDocuments(
       windowEnd = previousEnd;
     }
 
-    if (documents.length === 0 && fetchErrors.length === windows && fetchErrors.length > 0) {
+    if (documents.length === 0 && fetchErrors.length > 0) {
       throw new DocumentsSyncError('FETCH_FAILED', fetchErrors[0]);
     }
   }

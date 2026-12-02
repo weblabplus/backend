@@ -21,3 +21,9 @@ export const BOOT_LAB_REPO_API_KEY = (
 
 /** Api-Key του E-Fulfillment όπως υπάρχει στο .env (πριν το DB override) */
 export const BOOT_EFULFILLMENT_API_KEY = (process.env.EFULFILLMENT_API_KEY || '').trim();
+
+/** Stripe secret key — μόνο server-side, δεν εκτίθεται ποτέ στο frontend */
+export const BOOT_STRIPE_SECRET_KEY = (process.env.STRIPE_SECRET_KEY || '').trim();
+
+/** Stripe webhook signing secret (`whsec_...`) για επαλήθευση των webhooks */
+export const BOOT_STRIPE_WEBHOOK_SECRET = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();

@@ -21,6 +21,12 @@ export interface AuthUser {
   displayName?: string;
   role: 'doctor' | 'lab_technician' | 'admin';
   createdAt: string;
+  /** Έχει αποθηκευμένα στοιχεία σύνδεσης ΗΔΥΚΑ (e-Prescription); */
+  hasEfulfillment?: boolean;
+  /** Username φορέα (χωρίς password) — μόνο για εμφάνιση */
+  efulfillmentUsername?: string | null;
+  /** Τελευταίος συγχρονισμός με τον φορέα */
+  efulfillmentLastSyncAt?: string | null;
 }
 
 // ── Helpers ──
@@ -194,6 +200,10 @@ export class DbService {
       displayName: row.name,
       role: row.role || 'doctor',
       createdAt: row.createdAt?.toISOString?.() || row.createdAt,
+      hasEfulfillment: Boolean(row.hasEfulfillment),
+      efulfillmentUsername: row.efulfillmentUsername ?? null,
+      efulfillmentLastSyncAt:
+        row.efulfillmentLastSyncAt?.toISOString?.() || row.efulfillmentLastSyncAt || null,
     };
   }
 
@@ -292,7 +302,13 @@ export class DbService {
   async listUsers(): Promise<AuthUser[]> {
     if (!this.pool) return [];
     const res = await this.pool.query(
-      `SELECT ${DbService.USER_COLUMNS} FROM neon_auth."user" ORDER BY "createdAt" DESC`
+      `SELECT ${DbService.USER_COLUMNS},
+              (ue.user_id IS NOT NULL) AS "hasEfulfillment",
+              ue.epres_username AS "efulfillmentUsername",
+              ue.last_sync_at AS "efulfillmentLastSyncAt"
+         FROM neon_auth."user"
+         LEFT JOIN user_efulfillment ue ON ue.user_id = neon_auth."user".id
+        ORDER BY "createdAt" DESC`
     );
     return res.rows.map(row => DbService.mapUserRow(row));
   }
@@ -1933,8 +1949,17 @@ export class DbService {
          ), 0)::float8 AS overdue_amount,
          COALESCE(SUM(
            CASE
-             WHEN (data->'source'->>'deductedAmount') ~ '^-?[0-9]+(\\.[0-9]+)?$'
-               THEN (data->'source'->>'deductedAmount')::numeric
+             WHEN (data->'source'->>'deductedAmount') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN
+               CASE
+                 -- Πιστωτικά (αρνητικό υπόλοιπο) μειώνουν το σύνολο
+                 WHEN (data->'source'->>'deductedAmount')::numeric < 0
+                   THEN (data->'source'->>'deductedAmount')::numeric
+                 -- Υπόλοιπο κέντρου, αφού αφαιρεθούν οι τοπικές εξοφλήσεις (π.χ. Stripe)
+                 ELSE LEAST(
+                   GREATEST((data->'source'->>'deductedAmount')::numeric, 0),
+                   GREATEST(amount - paid_amount, 0)
+                 )
+               END
              ELSE 0
            END
          ) FILTER (WHERE status <> 'cancelled'), 0)::float8 AS center_outstanding,
@@ -2137,6 +2162,14 @@ export interface FinancePayment {
   paidAt: string;
   method?: string;
   notes?: string;
+  /** Stripe Checkout Session που δημιούργησε την πληρωμή (για idempotency) */
+  stripeSessionId?: string;
+  /** Stripe PaymentIntent της πληρωμής */
+  stripePaymentIntentId?: string;
+  /** Απόδειξη πληρωμής Stripe (receipt_url) */
+  stripeReceiptUrl?: string;
+  /** true = live mode, false = test mode (για σωστό link στο Dashboard) */
+  stripeLivemode?: boolean;
   createdAt: string;
 }
 

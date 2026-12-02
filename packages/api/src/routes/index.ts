@@ -1,4 +1,5 @@
 ﻿import express, { Request, Response, NextFunction } from 'express';
+import type Stripe from 'stripe';
 import cors from 'cors';
 import multer from 'multer';
 import { toNodeHandler } from 'better-auth/node';
@@ -9,11 +10,12 @@ import { reportGenerator } from '@medilab/report-generator';
 import { SeverityLevel, Patient, Visit, Referral, Exam, Appointment, AppointmentStatus } from '@medilab/core';
 import { referenceRangeManager } from '@medilab/reference-ranges';
 import { authMiddleware, requireRole, requestLogger, rateLimiter } from '../middleware';
-import { corsOptions, getAllowedOrigins, hasPublicOrigin, isDeployed, isLocalConfigLeaked } from '../config/cors';
+import { corsOptions, getAllowedOrigins, hasPublicOrigin, isDeployed, isLocalConfigLeaked, isOriginAllowed } from '../config/cors';
 import { DATA_DIR } from '../config/data-dir';
 import { dbService, financeStatusFromAmounts, type FinanceEntry, type FinancePayment, type FinanceEntryStatus } from '../db/db.service';
 import {
   getAuth,
+  getAuthPool,
   getAuthSession,
   deleteAuthUser,
   isAuthConfigured,
@@ -34,6 +36,7 @@ import {
   CONNECTION_TTL_MS,
 } from '../services/efulfillment.service';
 import { encryptSecret } from '../services/crypto.service';
+import { checkIntegrations } from '../services/integrations.service';
 import {
   sendReferralToCenter,
   previewCenterSend,
@@ -62,6 +65,16 @@ import {
   syncCenterDocuments,
   isDocumentsApiConfigured,
 } from '../services/documents-sync.service';
+import {
+  createFinanceCheckoutSession,
+  retrieveFinanceCheckoutSession,
+  getPaymentReceiptUrl,
+  constructStripeWebhookEvent,
+  describeStripeError,
+  isStripeConfigured,
+  isStripeWebhookConfigured,
+  STRIPE_MIN_AMOUNT,
+} from '../services/stripe.service';
 import {
   HapioError,
   createBookingForAppointment,
@@ -181,6 +194,78 @@ app.all('/api/better-auth/*', (req: Request, res: Response) => {
   toNodeHandler(getAuth())(req, res);
 });
 
+// Stripe webhook — πρέπει να μπει πριν το express.json() ώστε το raw body
+// να είναι διαθέσιμο για την επαλήθευση της υπογραφής (Stripe-Signature).
+app.post(
+  '/api/finance/stripe/webhook',
+  express.raw({ type: 'application/json' }),
+  async (req: Request, res: Response) => {
+    if (!isStripeConfigured()) {
+      res.status(503).json({
+        error: 'Οι πληρωμές Stripe δεν είναι ρυθμισμένες',
+        code: 'STRIPE_NOT_CONFIGURED',
+      });
+      return;
+    }
+    if (!isStripeWebhookConfigured()) {
+      res.status(503).json({
+        error: 'Το STRIPE_WEBHOOK_SECRET δεν έχει οριστεί',
+        code: 'STRIPE_WEBHOOK_NOT_CONFIGURED',
+      });
+      return;
+    }
+
+    const signature = req.headers['stripe-signature'];
+    if (!signature || Array.isArray(signature)) {
+      res.status(400).json({
+        error: 'Λείπει η υπογραφή Stripe',
+        code: 'STRIPE_SIGNATURE_MISSING',
+      });
+      return;
+    }
+
+    let event: Stripe.Event;
+    try {
+      event = constructStripeWebhookEvent(req.body as Buffer, signature);
+    } catch (error: any) {
+      res.status(400).json({
+        error: `Μη έγκυρο webhook Stripe: ${error?.message || 'signature'}`,
+        code: 'STRIPE_WEBHOOK_INVALID',
+      });
+      return;
+    }
+
+    try {
+      console.log(`💳 Stripe webhook: ${event.type} (${event.id})`);
+      if (
+        event.type === 'checkout.session.completed' ||
+        event.type === 'checkout.session.async_payment_succeeded'
+      ) {
+        const session = event.data.object as Stripe.Checkout.Session;
+        const entryId = String(
+          session.metadata?.financeEntryId || session.client_reference_id || ''
+        ).trim();
+        if (
+          session.metadata?.kind === 'finance_payment' &&
+          session.payment_status === 'paid' &&
+          entryId
+        ) {
+          const result = await withStripeEntryLock(entryId, () => recordStripePayment(session));
+          console.log(
+            `💳 Stripe webhook: πληρωμή ${
+              result.applied ? 'καταχωρήθηκε' : 'ήταν ήδη καταχωρημένη'
+            } για ${entryId}`
+          );
+        }
+      }
+      res.json({ received: true });
+    } catch (error: any) {
+      console.error('Stripe webhook error:', error?.message || error);
+      res.status(500).json({ error: 'Σφάλμα επεξεργασίας webhook Stripe' });
+    }
+  }
+);
+
 app.use(express.json({ limit: '10mb' }));
 app.use(requestLogger);
 app.use(rateLimiter(200, 60000)); // 200 requests per minute
@@ -210,9 +295,11 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       return;
     }
 
-    const assignedRole = (['doctor', 'lab_technician', 'admin'].includes(role)
-      ? role
-      : 'doctor') as 'doctor' | 'lab_technician' | 'admin';
+    // Οι διαχειριστές δεν δημιουργούνται από τη δημόσια φόρμα εγγραφής.
+    // Μόνο το bootstrap script (create-admin) μπορεί να ορίσει ρόλο admin.
+    const assignedRole = (role === 'lab_technician' ? 'lab_technician' : 'doctor') as
+      | 'doctor'
+      | 'lab_technician';
 
     // Δημιουργία χρήστη στο Better Auth (πίνακας "user" στη Neon)
     // Το role δεν περνά από το body για λόγους ασφαλείας — ορίζεται server-side.
@@ -302,6 +389,74 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       code: 'LOGIN_ERROR',
     });
   }
+});
+
+/**
+ * Admin login — μόνο για διαχειριστές.
+ * Είναι ξεχωριστό endpoint ώστε το admin app να μην μπορεί να συνδεθεί
+ * με λογαριασμό γιατρού/τεχνικού, ακόμη κι αν κάποιος καλέσει το API χειροκίνητα.
+ */
+app.post('/api/auth/admin/login', async (req: Request, res: Response) => {
+  let issuedToken = '';
+
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      res.status(400).json({
+        error: 'Απαιτούνται email και password',
+        code: 'VALIDATION_ERROR',
+      });
+      return;
+    }
+
+    const { headers, response } = await getAuth().api.signInEmail({
+      body: { email, password },
+      returnHeaders: true,
+    });
+
+    issuedToken = headers.get('set-auth-token') || '';
+
+    const profile = await dbService.getUserProfileByEmail(response.user.email);
+
+    if (!profile || profile.role !== 'admin') {
+      // Ακύρωση του session που μόλις δημιουργήθηκε — δεν επιτρέπεται σε μη-admin.
+      const pool = getAuthPool();
+      if (pool && issuedToken) {
+        await pool.query('DELETE FROM neon_auth."session" WHERE token = $1', [issuedToken]);
+      }
+
+      res.status(403).json({
+        error: 'Η πρόσβαση είναι μόνο για διαχειριστές',
+        code: 'ADMIN_ONLY',
+      });
+      return;
+    }
+
+    res.json({
+      user: profile,
+      token: issuedToken,
+      message: 'Επιτυχής σύνδεση διαχειριστή',
+    });
+  } catch {
+    res.status(401).json({
+      error: 'Λάθος email ή κωδικός',
+      code: 'LOGIN_ERROR',
+    });
+  }
+});
+
+/** Επαλήθευση session διαχειριστή (χρησιμοποιείται από το admin app) */
+app.get('/api/auth/admin/me', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  res.json({
+    user: {
+      uid: req.user!.uid,
+      id: req.user!.authUserId,
+      email: req.user!.email,
+      displayName: req.user!.displayName,
+      role: req.user!.role,
+    },
+  });
 });
 
 /** Λήψη προφίλ τρέχοντος χρήστη */
@@ -1060,10 +1215,36 @@ app.post('/api/reminders/run', authMiddleware(true), async (req: Request, res: R
 // ============================================================
 // ADMIN ROUTES (admin only)
 // ============================================================
+
+/**
+ * GET /api/admin/integrations — health checks & usage balances
+ * για τις εξωτερικές ενοποιήσεις (ΗΔΥΚΑ, Microanalysi, GNews,
+ * Hapio, Brevo, Stripe).
+ *
+ * ?refresh=1 παρακάμπτει το cache των 20s.
+ */
+app.get(
+  '/api/admin/integrations',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const integrations = await checkIntegrations({
+        userId: req.user!.uid,
+        refresh,
+      });
+
+      res.json({ integrations, checkedAt: new Date().toISOString() });
+    } catch (error: any) {
+      res.status(500).json({ error: error?.message || 'Σφάλμα ελέγχου ενοποιήσεων' });
+    }
+  }
+);
+
 /** Λίστα χρηστών */
 app.get(
-  '/api/admin/users',
-  authMiddleware(),
+  '/api/admin/users',  authMiddleware(),
   requireRole('admin'),
   async (_req: Request, res: Response) => {
     try {
@@ -1071,6 +1252,88 @@ app.get(
       res.json({ users, total: users.length });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+/** Δημιουργία χρήστη από διαχειριστή */
+app.post(
+  '/api/admin/users',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const { email, password, displayName, role } = req.body;
+
+      if (!email || !password || !displayName) {
+        res.status(400).json({
+          error: 'Απαιτούνται email, password και ονοματεπώνυμο',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+
+      if (String(password).length < 8) {
+        res.status(400).json({
+          error: 'Ο κωδικός πρέπει να έχει τουλάχιστον 8 χαρακτήρες',
+          code: 'WEAK_PASSWORD',
+        });
+        return;
+      }
+
+      if (!['doctor', 'lab_technician', 'admin'].includes(role)) {
+        res.status(400).json({ error: 'Μη έγκυρος ρόλος', code: 'INVALID_ROLE' });
+        return;
+      }
+
+      const existing = await dbService.getUserProfileByEmail(email);
+      if (existing) {
+        res.status(409).json({
+          error: 'Το email χρησιμοποιείται ήδη',
+          code: 'USER_ALREADY_EXISTS',
+        });
+        return;
+      }
+
+      const { response } = await getAuth().api.signUpEmail({
+        body: { email, password, name: displayName },
+        returnHeaders: true,
+      });
+
+      // Το autoSignIn δημιουργεί session — δεν χρειάζεται για λογαριασμό που
+      // δημιουργεί ο διαχειριστής.
+      const pool = getAuthPool();
+      if (pool) {
+        await pool.query('DELETE FROM neon_auth."session" WHERE "userId" = $1', [
+          response.user.id,
+        ]);
+      }
+
+      const profile =
+        (await dbService.updateUserProfile(response.user.id, {
+          displayName,
+          role,
+        })) || {
+          uid: response.user.id,
+          id: response.user.id,
+          email,
+          displayName,
+          role,
+          createdAt: new Date().toISOString(),
+        };
+
+      res.status(201).json({ user: profile, message: 'Ο χρήστης δημιουργήθηκε' });
+    } catch (error: any) {
+      const message =
+        error?.body?.code === 'USER_ALREADY_EXISTS' ||
+        error?.status === 'UNPROCESSABLE_ENTITY'
+          ? 'Το email χρησιμοποιείται ήδη'
+          : error?.body?.message || error?.message || 'Σφάλμα δημιουργίας χρήστη';
+
+      res.status(400).json({
+        error: message,
+        code: error?.body?.code || 'USER_CREATE_ERROR',
+      });
     }
   }
 );
@@ -1087,7 +1350,23 @@ app.put(
         res.status(400).json({ error: 'Μη έγκυρος ρόλος' });
         return;
       }
-      await dbService.updateUserProfile(req.params.uid, { role }).catch(() => {});
+
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      // Ασφάλεια: ο διαχειριστής δεν μπορεί να αφαιρέσει τον δικό του ρόλο.
+      if (profile.id === req.user!.authUserId || profile.uid === req.user!.uid) {
+        res.status(400).json({
+          error: 'Δεν μπορείτε να αλλάξετε τον δικό σας ρόλο',
+          code: 'SELF_ROLE_CHANGE',
+        });
+        return;
+      }
+
+      await dbService.updateUserProfile(req.params.uid, { role });
       res.json({ message: 'Ο ρόλος ενημερώθηκε επιτυχώς', uid: req.params.uid, role });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -1108,9 +1387,236 @@ app.delete(
         res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
         return;
       }
+
+      // Ασφάλεια: ο διαχειριστής δεν μπορεί να διαγράψει τον εαυτό του.
+      if (profile.id === req.user!.authUserId || profile.uid === req.user!.uid) {
+        res.status(400).json({
+          error: 'Δεν μπορείτε να διαγράψετε τον δικό σας λογαριασμό',
+          code: 'SELF_DELETE',
+        });
+        return;
+      }
+
       await deleteAuthUser(profile.id || profile.uid);
       await dbService.deleteUser(req.params.uid).catch(() => {});
       res.json({ message: 'Ο χρήστης διαγράφηκε επιτυχώς' });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+// ── ΗΔΥΚΑ (e-Prescription) credentials ανά χρήστη — admin only ──
+//
+// Η ρύθμιση username/password του φορέα γίνεται πλέον από το admin console.
+// Τα διαπιστευτήρια αποθηκεύονται κρυπτογραφημένα με το ίδιο κλειδί
+// (EFULFILLMENT_ENCRYPTION_KEY) και χρησιμοποιούνται από όλες τις ροές.
+
+/** Το κλειδί του χρήστη που χρησιμοποιεί το efulfillment (Better Auth id) */
+function efulfillmentUserKey(profile: { id?: string; uid: string }): string {
+  return profile.id || profile.uid;
+}
+
+app.get(
+  '/api/admin/users/:uid/efulfillment',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const userId = efulfillmentUserKey(profile);
+      const state = await dbService.getEfulfillmentState(userId);
+      const lastSyncAt = state.lastSyncAt ? new Date(state.lastSyncAt) : null;
+      const provider = state.profile as any;
+
+      res.json({
+        user: {
+          uid: profile.uid,
+          id: profile.id,
+          email: profile.email,
+          displayName: profile.displayName,
+          role: profile.role,
+        },
+        apiKeyConfigured: isEfulfillmentConfigured(),
+        baseUrl: (process.env.EFULFILLMENT_BASE_URL || 'https://testeps.e-prescription.gr/efulfillment')
+          .replace(/\/+$/, ''),
+        hasCredentials: state.hasCredentials,
+        username: state.username || null,
+        lastSyncAt: state.lastSyncAt || null,
+        lastAttemptAt: state.lastAttemptAt || null,
+        lastError: state.lastError || null,
+        expiresAt: lastSyncAt
+          ? new Date(lastSyncAt.getTime() + CONNECTION_TTL_MS).toISOString()
+          : null,
+        connectionTtlHours: Math.round(CONNECTION_TTL_MS / (60 * 60 * 1000)),
+        profile: provider
+          ? {
+              fullName: provider.fullName ?? null,
+              amka: provider.amka ?? null,
+              afm: provider.afm ?? null,
+              organizationName: provider.organizationName ?? null,
+              practitionerId: provider.practitionerId ?? null,
+              isExamCenter: provider.isExamCenter ?? null,
+              canExecuteExam: provider.canExecuteExam ?? null,
+              canAddExamResults: provider.canAddExamResults ?? null,
+            }
+          : null,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+app.put(
+  '/api/admin/users/:uid/efulfillment',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const { username, password } = req.body;
+
+      if (!username || typeof username !== 'string' || username.trim().length < 2) {
+        res.status(400).json({ error: 'Απαιτείται username φορέα', code: 'VALIDATION_ERROR' });
+        return;
+      }
+
+      if (!password || typeof password !== 'string' || password.length < 4) {
+        res.status(400).json({ error: 'Απαιτείται password φορέα', code: 'VALIDATION_ERROR' });
+        return;
+      }
+
+      if (!isEfulfillmentConfigured()) {
+        res.status(503).json({
+          error: 'Το EFULFILLMENT_API_KEY δεν έχει οριστεί στο API',
+          code: 'API_KEY_MISSING',
+        });
+        return;
+      }
+
+      const userId = efulfillmentUserKey(profile);
+
+      // Δεν περνάμε doctorIp: το υπάρχον (από τη σύνδεση του χρήστη) διατηρείται.
+      await dbService.saveEfulfillmentCredentials(userId, {
+        username: username.trim(),
+        passwordEnc: encryptSecret(password),
+      });
+
+      console.log(
+        `🔐 [Admin] ${req.user!.email} ενημέρωσε τα στοιχεία ΗΔΥΚΑ του χρήστη ${profile.email}`
+      );
+
+      const result = await syncUser(userId, { force: true });
+      const state = await dbService.getEfulfillmentState(userId);
+
+      if (!result.ok) {
+        res.status(502).json({
+          error: result.error || 'Αποτυχία σύνδεσης με τον φορέα',
+          code: result.code || 'EFULFILLMENT_ERROR',
+          saved: true,
+          username: state.username || username.trim(),
+          hasCredentials: state.hasCredentials,
+          lastError: state.lastError || result.error || null,
+        });
+        return;
+      }
+
+      const lastSyncAt = state.lastSyncAt ? new Date(state.lastSyncAt) : new Date();
+
+      res.json({
+        message: 'Τα στοιχεία αποθηκεύτηκαν και η σύνδεση με τον φορέα ολοκληρώθηκε',
+        saved: true,
+        username: state.username || username.trim(),
+        hasCredentials: true,
+        lastSyncAt: lastSyncAt.toISOString(),
+        expiresAt: new Date(lastSyncAt.getTime() + CONNECTION_TTL_MS).toISOString(),
+        lastError: null,
+        profile: result.data ?? null,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/users/:uid/efulfillment/refresh',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      const userId = efulfillmentUserKey(profile);
+      const state = await dbService.getEfulfillmentState(userId);
+
+      if (!state.hasCredentials) {
+        res.status(400).json({
+          error: 'Ο χρήστης δεν έχει αποθηκευμένα στοιχεία σύνδεσης ΗΔΥΚΑ',
+          code: 'NO_CREDENTIALS',
+        });
+        return;
+      }
+
+      const result = await syncUser(userId, { force: true });
+
+      if (!result.ok) {
+        res.status(502).json({
+          error: result.error || 'Αποτυχία ανανέωσης σύνδεσης',
+          code: result.code || 'EFULFILLMENT_ERROR',
+        });
+        return;
+      }
+
+      const refreshed = await dbService.getEfulfillmentState(userId);
+      const lastSyncAt = refreshed.lastSyncAt ? new Date(refreshed.lastSyncAt) : new Date();
+
+      res.json({
+        message: 'Η σύνδεση με τον φορέα ανανεώθηκε',
+        lastSyncAt: lastSyncAt.toISOString(),
+        expiresAt: new Date(lastSyncAt.getTime() + CONNECTION_TTL_MS).toISOString(),
+        profile: result.data ?? null,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+app.delete(
+  '/api/admin/users/:uid/efulfillment',
+  authMiddleware(),
+  requireRole('admin'),
+  async (req: Request, res: Response) => {
+    try {
+      const profile = await dbService.getUserProfile(req.params.uid);
+      if (!profile) {
+        res.status(404).json({ error: 'Ο χρήστης δεν βρέθηκε' });
+        return;
+      }
+
+      await dbService.deleteEfulfillmentCredentials(efulfillmentUserKey(profile));
+
+      console.log(
+        `🧹 [Admin] ${req.user!.email} διέγραψε τα στοιχεία ΗΔΥΚΑ του χρήστη ${profile.email}`
+      );
+
+      res.json({ message: 'Τα στοιχεία σύνδεσης ΗΔΥΚΑ διαγράφηκαν' });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -3537,8 +4043,106 @@ const FINANCE_STATUSES = ['pending', 'partial', 'settled', 'cancelled'] as const
 const AUTO_SYNC_MONTHS = 6;
 /** Χειροκίνητος συγχρονισμός (κουμπί «Ανανέωση»): 30ετία */
 const MANUAL_SYNC_MONTHS = 360;
+/** Μετά από αποτυχημένο αυτόματο συγχρονισμό, επανάληψη μετά από 1 ώρα */
+const AUTO_SYNC_RETRY_MS = 60 * 60 * 1000;
 
 const roundMoney = (value: number) => Math.round(value * 100) / 100;
+
+/** Origin του frontend για τα success/cancel URLs του Stripe */
+function resolveFrontendOrigin(req: Request): string {
+  const origin = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+  if (origin && isOriginAllowed(origin)) return origin;
+
+  const configured = getAllowedOrigins().find(item => item !== '*' && !item.includes('*'));
+  if (configured) return configured.replace(/\/+$/, '');
+
+  return 'http://localhost:3000';
+}
+
+/** Σειριοποίηση εγγραφών Stripe ανά κίνηση (webhook και verify μπορεί να τρέξουν ταυτόχρονα) */
+const stripeEntryLocks = new Map<string, Promise<unknown>>();
+
+function withStripeEntryLock<T>(entryId: string, task: () => Promise<T>): Promise<T> {
+  const previous = stripeEntryLocks.get(entryId) || Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  stripeEntryLocks.set(entryId, tail);
+  tail.finally(() => {
+    if (stripeEntryLocks.get(entryId) === tail) stripeEntryLocks.delete(entryId);
+  });
+  return run;
+}
+
+/** Ο χρήστης μπορεί να διαχειριστεί την κίνηση (οι admins βλέπουν όλες) */
+function canAccessFinanceEntry(req: Request, entry: FinanceEntry): boolean {
+  return req.user?.role === 'admin' || !entry.doctorId || entry.doctorId === req.user?.uid;
+}
+
+/**
+ * Καταχώρηση πληρωμής από Stripe Checkout Session.
+ * Idempotent: αν η session έχει ήδη καταχωρηθεί στην κίνηση, δεν διπλογράφεται.
+ */
+async function recordStripePayment(
+  session: Stripe.Checkout.Session
+): Promise<{ entry: FinanceEntry; applied: boolean }> {
+  const entryId = String(
+    session.metadata?.financeEntryId || session.client_reference_id || ''
+  ).trim();
+  if (!entryId) {
+    throw new Error('Η πληρωμή Stripe δεν περιέχει financeEntryId');
+  }
+
+  const entry = await dbService.getFinanceEntry(entryId);
+  if (!entry) {
+    throw new Error(`Η κίνηση ταμείου ${entryId} δεν βρέθηκε`);
+  }
+
+  const payments = entry.payments || [];
+  if (payments.some(payment => payment.stripeSessionId === session.id)) {
+    return { entry, applied: false };
+  }
+
+  const amount = roundMoney(Number(session.amount_total || 0) / 100);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Μη έγκυρο ποσό πληρωμής από το Stripe');
+  }
+
+  const now = new Date().toISOString();
+  const paidAt = new Date(
+    (session.created || Math.floor(Date.now() / 1000)) * 1000
+  )
+    .toISOString()
+    .slice(0, 10);
+  const paymentIntent = session.payment_intent;
+  const paymentIntentId =
+    typeof paymentIntent === 'string' ? paymentIntent : paymentIntent?.id;
+  const stripeReceiptUrl = paymentIntentId
+    ? await getPaymentReceiptUrl(paymentIntentId)
+    : undefined;
+
+  const payment: FinancePayment = {
+    id: `payment_stripe_${session.id}`,
+    amount,
+    paidAt,
+    method: 'Stripe',
+    notes: `Stripe Checkout · ${session.id}`,
+    stripeSessionId: session.id,
+    stripePaymentIntentId: paymentIntentId,
+    stripeReceiptUrl,
+    stripeLivemode: Boolean(session.livemode),
+    createdAt: now,
+  };
+
+  const saved = await dbService.updateFinanceEntry(entry.id, {
+    paidAmount: roundMoney(entry.paidAmount + amount),
+    payments: [...payments, payment],
+  });
+
+  return { entry: saved, applied: true };
+}
 
 function parseFinanceAmount(value: any): number | null {
   if (value === undefined || value === null || value === '') return null;
@@ -3873,6 +4477,155 @@ app.delete(
   }
 );
 
+/** GET /api/finance/stripe/status — αν είναι ρυθμισμένες οι πληρωμές Stripe */
+app.get('/api/finance/stripe/status', authMiddleware(), (_req: Request, res: Response) => {
+  res.json({
+    configured: isStripeConfigured(),
+    webhookConfigured: isStripeWebhookConfigured(),
+    minAmount: STRIPE_MIN_AMOUNT,
+  });
+});
+
+/** POST /api/finance/entries/:id/stripe/checkout — Stripe Checkout για ανεξόφλητη κίνηση */
+app.post(
+  '/api/finance/entries/:id/stripe/checkout',
+  authMiddleware(),
+  async (req: Request, res: Response) => {
+    try {
+      if (!isStripeConfigured()) {
+        res.status(503).json({
+          error: 'Οι πληρωμές Stripe δεν είναι ρυθμισμένες',
+          code: 'STRIPE_NOT_CONFIGURED',
+        });
+        return;
+      }
+
+      const entry = await dbService.getFinanceEntry(req.params.id);
+      if (!entry) {
+        res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
+        return;
+      }
+      if (!canAccessFinanceEntry(req, entry)) {
+        res.status(403).json({ error: 'Δεν έχετε πρόσβαση σε αυτή την κίνηση', code: 'FORBIDDEN' });
+        return;
+      }
+      if (entry.status === 'cancelled') {
+        res.status(409).json({ error: 'Η κίνηση είναι ακυρωμένη', code: 'ENTRY_CANCELLED' });
+        return;
+      }
+
+      const balance = roundMoney(Math.max(0, entry.amount - entry.paidAmount));
+      if (balance <= 0.005) {
+        res.status(400).json({
+          error: 'Η κίνηση είναι ήδη εξοφλημένη',
+          code: 'ALREADY_SETTLED',
+          balance: 0,
+        });
+        return;
+      }
+
+      const requested =
+        req.body?.amount === undefined || req.body?.amount === null || req.body?.amount === ''
+          ? balance
+          : parseFinanceAmount(req.body.amount);
+      if (requested === null || requested <= 0) {
+        res.status(400).json({ error: 'Συμπληρώστε έγκυρο ποσό', code: 'VALIDATION_ERROR' });
+        return;
+      }
+      if (requested > balance + 0.005) {
+        res.status(400).json({
+          error: `Το ποσό υπερβαίνει το υπόλοιπο (${balance.toFixed(2)} €)`,
+          code: 'AMOUNT_EXCEEDS_BALANCE',
+          balance,
+        });
+        return;
+      }
+      if (requested < STRIPE_MIN_AMOUNT) {
+        res.status(400).json({
+          error: `Το ελάχιστο ποσό πληρωμής με κάρτα είναι ${STRIPE_MIN_AMOUNT.toFixed(2)} €`,
+          code: 'AMOUNT_TOO_SMALL',
+        });
+        return;
+      }
+
+      const session = await createFinanceCheckoutSession({
+        entryId: entry.id,
+        doctorId: entry.doctorId || req.user?.uid,
+        partyName: entry.partyName,
+        description: entry.description,
+        amount: requested,
+        origin: resolveFrontendOrigin(req),
+      });
+
+      res.status(201).json({ sessionId: session.id, url: session.url, amount: requested });
+    } catch (error: any) {
+      const info = describeStripeError(error);
+      const status = info.code === 'STRIPE_NOT_CONFIGURED' ? 503 : 502;
+      res.status(status).json({ error: info.message, code: info.code });
+    }
+  }
+);
+
+/** POST /api/finance/entries/:id/stripe/verify — επαλήθευση πληρωμής μετά το redirect */
+app.post(
+  '/api/finance/entries/:id/stripe/verify',
+  authMiddleware(),
+  async (req: Request, res: Response) => {
+    try {
+      if (!isStripeConfigured()) {
+        res.status(503).json({
+          error: 'Οι πληρωμές Stripe δεν είναι ρυθμισμένες',
+          code: 'STRIPE_NOT_CONFIGURED',
+        });
+        return;
+      }
+
+      const entry = await dbService.getFinanceEntry(req.params.id);
+      if (!entry) {
+        res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
+        return;
+      }
+      if (!canAccessFinanceEntry(req, entry)) {
+        res.status(403).json({ error: 'Δεν έχετε πρόσβαση σε αυτή την κίνηση', code: 'FORBIDDEN' });
+        return;
+      }
+
+      const sessionId = String(req.body?.sessionId || '').trim();
+      if (!sessionId) {
+        res.status(400).json({ error: 'Λείπει το sessionId', code: 'VALIDATION_ERROR' });
+        return;
+      }
+
+      const session = await retrieveFinanceCheckoutSession(sessionId);
+      const sessionEntryId = String(
+        session.metadata?.financeEntryId || session.client_reference_id || ''
+      ).trim();
+      if (sessionEntryId !== entry.id) {
+        res.status(409).json({
+          error: 'Η πληρωμή δεν αντιστοιχεί σε αυτή την κίνηση',
+          code: 'SESSION_MISMATCH',
+        });
+        return;
+      }
+      if (session.payment_status !== 'paid') {
+        res.status(409).json({
+          error: 'Η πληρωμή δεν έχει ολοκληρωθεί',
+          code: 'PAYMENT_NOT_COMPLETED',
+          paymentStatus: session.payment_status,
+        });
+        return;
+      }
+
+      const result = await withStripeEntryLock(entry.id, () => recordStripePayment(session));
+      res.json({ entry: result.entry, applied: result.applied, alreadyApplied: !result.applied });
+    } catch (error: any) {
+      const info = describeStripeError(error);
+      const status = info.code === 'STRIPE_NOT_CONFIGURED' ? 503 : 502;
+      res.status(status).json({ error: info.message, code: info.code });
+    }
+  }
+);
+
 /** DELETE /api/finance/entries/:id — διαγραφή κίνησης */
 app.delete('/api/finance/entries/:id', authMiddleware(), async (req: Request, res: Response) => {
   try {
@@ -3904,13 +4657,27 @@ app.post('/api/finance/sync', authMiddleware(), async (req: Request, res: Respon
 
     if (mode === 'auto') {
       const lastAutoSync = await dbService.getSetting(AUTO_SYNC_KEY);
-      if (lastAutoSync === today) {
+
+      // Επιτυχημένος συγχρονισμός → μία φορά την ημέρα.
+      // Αποτυχημένη προσπάθεια → επανάληψη μόνο μετά από AUTO_SYNC_RETRY_MS.
+      let skip = lastAutoSync === today;
+      if (!skip && lastAutoSync?.startsWith('fail:')) {
+        const attemptedAt = new Date(lastAutoSync.slice(5));
+        if (!Number.isNaN(attemptedAt.getTime())) {
+          skip = Date.now() - attemptedAt.getTime() < AUTO_SYNC_RETRY_MS;
+        }
+      }
+
+      if (skip) {
         res.json({
           skipped: true,
           mode,
           lastSyncAt: lastAutoSync,
           monthsBack: AUTO_SYNC_MONTHS,
-          message: 'Ο αυτόματος συγχρονισμός έχει ήδη εκτελεστεί σήμερα',
+          message:
+            lastAutoSync === today
+              ? 'Ο αυτόματος συγχρονισμός έχει ήδη εκτελεστεί σήμερα'
+              : 'Έγινε πρόσφατη προσπάθεια συγχρονισμού — δοκιμάστε ξανά σε λίγο',
           results: [],
         });
         return;
@@ -3953,24 +4720,44 @@ app.post('/api/finance/sync', authMiddleware(), async (req: Request, res: Respon
           skipped: 0,
           errors: [],
           error: err?.message || String(err),
+          errorCode: err?.code,
         });
       }
     }
 
+    /** Αν όλα τα κέντρα απέτυχαν με 5xx/δίχως ρύθμιση, ενημερώνουμε αναλόγως */
+    const allFailedWith = (codes: string[]) =>
+      results.length > 0 &&
+      results.every(result => result.error) &&
+      results.every(result => codes.includes(String(result.errorCode || '')));
+
     const failed = results.filter(result => result.error);
     if (failed.length === results.length) {
       const error = failed[0].error || 'Ο συγχρονισμός απέτυχε';
-      // Καταγράφουμε την ημερήσια προσπάθεια ώστε να μην επαναλαμβάνεται σε κάθε άνοιγμα
+      // Καταγράφουμε την αποτυχημένη προσπάθεια (cooldown) ώστε να μην
+      // επαναλαμβάνεται σε κάθε άνοιγμα, αλλά να ξαναδοκιμάζει αργότερα.
       if (mode === 'auto') {
         try {
-          await dbService.setSetting(AUTO_SYNC_KEY, today);
+          await dbService.setSetting(AUTO_SYNC_KEY, `fail:${new Date().toISOString()}`);
         } catch (err: any) {
-          console.warn('Finance auto sync date save failed:', err?.message || err);
+          console.warn('Finance auto sync marker save failed:', err?.message || err);
         }
       }
-      res.status(error.includes('δεν βρέθηκε') ? 404 : 502).json({
+
+      const providerDown = allFailedWith(['HTTP_500', 'HTTP_502', 'HTTP_503', 'HTTP_504', 'PROVIDER_ERROR']);
+      const notConfigured =
+        failed[0].errorCode === 'DOCUMENTS_NOT_CONFIGURED' ||
+        failed[0].errorCode === 'CENTER_NOT_FOUND' ||
+        failed[0].errorCode === 'NOT_CONFIGURED';
+
+      res.status(providerDown ? 502 : notConfigured ? 422 : error.includes('δεν βρέθηκε') ? 404 : 502).json({
         error,
-        code: 'DOCUMENTS_SYNC_FAILED',
+        code: providerDown
+          ? 'PROVIDER_UNAVAILABLE'
+          : notConfigured
+          ? 'DOCUMENTS_NOT_CONFIGURED'
+          : 'DOCUMENTS_SYNC_FAILED',
+        providerDown,
         results,
       });
       return;
@@ -3984,8 +4771,7 @@ app.post('/api/finance/sync', authMiddleware(), async (req: Request, res: Respon
       )
       .join(' · ');
 
-    // Σημειώνουμε την ημερήσια προσπάθεια (και σε αποτυχία) ώστε να μην
-    // επαναλαμβάνεται συγχρονισμός σε κάθε άνοιγμα της σελίδας.
+    // Επιτυχημένος αυτόματος συγχρονισμός → κανένας νέος συγχρονισμός σήμερα.
     if (mode === 'auto') {
       try {
         await dbService.setSetting(AUTO_SYNC_KEY, today);
