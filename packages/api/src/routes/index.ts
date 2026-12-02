@@ -580,7 +580,7 @@ app.get('/api/efulfillment/me', authMiddleware(), async (req: Request, res: Resp
 });
 
 /** Αποθήκευση στοιχείων σύνδεσης φορέα + άμεση άντληση */
-app.put('/api/efulfillment/credentials', authMiddleware(), async (req: Request, res: Response) => {
+app.put('/api/efulfillment/credentials', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const userId = req.user!.authUserId || req.user!.uid;
     const { username, password } = req.body;
@@ -645,7 +645,7 @@ app.post('/api/efulfillment/refresh', authMiddleware(), async (req: Request, res
 });
 
 /** Διαγραφή αποθηκευμένων στοιχείων φορέα */
-app.delete('/api/efulfillment/credentials', authMiddleware(), async (req: Request, res: Response) => {
+app.delete('/api/efulfillment/credentials', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const userId = req.user!.authUserId || req.user!.uid;
     await dbService.deleteEfulfillmentCredentials(userId);
@@ -849,14 +849,26 @@ app.put(
   }
 );
 
-/** Δοκιμή του Api-Key με τα αποθηκευμένα credentials του admin */
+/** Δοκιμή του Api-Key με τα αποθηκευμένα credentials (προαιρετικά συγκεκριμένου χρήστη) */
 app.post(
   '/api/admin/efulfillment/test',
   authMiddleware(),
   requireRole('admin'),
   async (req: Request, res: Response) => {
     try {
-      const userId = req.user!.authUserId || req.user!.uid;
+      let userId = req.user!.authUserId || req.user!.uid;
+      const requestedUserId =
+        typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+
+      if (requestedUserId) {
+        const profile = await dbService.getUserProfile(requestedUserId);
+        if (!profile) {
+          res.status(404).json({ ok: false, error: 'Ο χρήστης δεν βρέθηκε', code: 'USER_NOT_FOUND' });
+          return;
+        }
+        userId = profile.id || profile.uid;
+      }
+
       const creds = await dbService.getEfulfillmentCredentials(userId);
       const result = await testApiKey(creds || undefined);
 
@@ -2703,8 +2715,8 @@ app.delete(
   }
 );
 
-/** PUT /api/lab-profile — αποθήκευση/παράκαμψη στοιχείων εργαστηρίου */
-app.put('/api/lab-profile', authMiddleware(), async (req: Request, res: Response) => {
+/** PUT /api/lab-profile — αποθήκευση/παράκαμψη στοιχείων εργαστηρίου (admin only) */
+app.put('/api/lab-profile', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const { labName, vatNumber, licenseNumber, doctorSpecialty } = req.body || {};
     const cleanVat = String(vatNumber ?? '').replace(/\D/g, '');
