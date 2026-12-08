@@ -37,6 +37,7 @@ import {
 } from '../services/efulfillment.service';
 import { encryptSecret } from '../services/crypto.service';
 import { checkIntegrations } from '../services/integrations.service';
+import { generateSampleBarcode, normalizeSampleBarcode } from '../services/sample-barcode.service';
 import {
   sendReferralToCenter,
   previewCenterSend,
@@ -1878,6 +1879,8 @@ app.post('/api/visits', authMiddleware(), async (req: Request, res: Response) =>
       notes: notes || '',
       doctorId: req.user?.uid,
       status: status || 'scheduled',
+      // Barcode δείγματος για τους αναλυτές (ξεχωριστό από το barcode κέντρου).
+      sampleBarcode: normalizeSampleBarcode(req.body.sampleBarcode) || generateSampleBarcode(visitDate),
       createdAt: now,
       updatedAt: now,
     };

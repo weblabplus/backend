@@ -57,6 +57,19 @@ CREATE INDEX IF NOT EXISTS idx_visits_patient ON visits(patient_id);
 CREATE INDEX IF NOT EXISTS idx_visits_doctor ON visits(doctor_id);
 CREATE INDEX IF NOT EXISTS idx_visits_date ON visits(visit_date);
 
+-- Barcode δείγματος για host query των αναλυτών (ξεχωριστό από το barcode
+-- αποστολής σε κέντρο αναφοράς). Backfill για υπάρχουσες επισκέψεις.
+UPDATE visits
+   SET data = data || jsonb_build_object(
+         'sampleBarcode',
+         'VB-' || coalesce(to_char(visit_date, 'YYYYMMDD'), '00000000') || '-' ||
+         upper(substr(md5(id), 1, 4))
+       ),
+       updated_at = NOW()
+ WHERE coalesce(data->>'sampleBarcode', '') = '';
+
+CREATE INDEX IF NOT EXISTS idx_visits_sample_barcode ON visits ((data->>'sampleBarcode'));
+
 -- Referrals
 CREATE TABLE IF NOT EXISTS referrals (
   id TEXT PRIMARY KEY,

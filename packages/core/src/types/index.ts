@@ -192,6 +192,11 @@ export interface Visit {
   notes?: string;        // σημειώσεις
   doctorId?: string;
   status: VisitStatus;
+  /**
+   * Barcode δείγματος για τους αναλυτές (host query).
+   * ΔΕΝ είναι το barcode αποστολής σε κέντρο αναφοράς (reference center config).
+   */
+  sampleBarcode?: string;
   createdAt: string;
   updatedAt: string;
 }
