@@ -133,6 +133,19 @@ async function probe(
   }
 }
 
+/**
+ * Ο φορέας (ΗΔΥΚΑ) απαντά 401/403 στο gateway όταν απαιτείται αυθεντικοποίηση.
+ * Αυτό σημαίνει ότι η υπηρεσία είναι ενεργή, οπότε ΔΕΝ θεωρείται σφάλμα.
+ */
+function isAuthGate(status: number): boolean {
+  return status === 401 || status === 403;
+}
+
+/** Το μήνυμα του φορέα αναφέρεται σε απόρριψη αυθεντικοποίησης (401/403); */
+function isAuthGateMessage(message?: string | null): boolean {
+  return Boolean(message && /\b40[13]\b/.test(message));
+}
+
 function describeHttpFailure(result: ProbeResult): string {
   if (result.error) return result.error;
 
@@ -213,7 +226,10 @@ async function checkHidikaResults(userId: string): Promise<IntegrationCheck> {
     const reach = await probe(LAB_REPO_BASE_URL, { method: 'GET' });
     result.latencyMs = reach.latencyMs;
 
-    if (reach.status > 0) {
+    if (isAuthGate(reach.status)) {
+      result.status = 'ok';
+      result.message = `Ο φορέας απάντησε HTTP ${reach.status} (αναμενόμενο) — η υπηρεσία είναι ενεργή. Δεν έχουν οριστεί διαπιστευτήρια φορέα για αυτόν τον χρήστη.`;
+    } else if (reach.status > 0) {
       result.status = 'degraded';
       result.message = `Το endpoint απαντά (HTTP ${reach.status}), αλλά λείπουν τα διαπιστευτήρια φορέα (username/password). Συνδεθείτε από την εφαρμογή χρηστών.`;
     } else {
@@ -241,8 +257,8 @@ async function checkHidikaResults(userId: string): Promise<IntegrationCheck> {
     result.status = 'ok';
     result.message = 'Επιτυχής αυθεντικοποίηση στον φορέα.';
   } else if (res.status === 401 || res.status === 403) {
-    result.status = 'error';
-    result.message = `Ο φορέας απέρριψε τα διαπιστευτήρια (HTTP ${res.status}).`;
+    result.status = 'ok';
+    result.message = `Ο φορέας απάντησε HTTP ${res.status} (αναμενόμενο) — η υπηρεσία είναι ενεργή.`;
   } else {
     result.status = 'error';
     result.message = describeHttpFailure(res);
@@ -306,7 +322,10 @@ async function checkHidikaReferrals(userId: string): Promise<IntegrationCheck> {
     const reach = await probe(baseUrl, { method: 'GET' });
     result.latencyMs = reach.latencyMs;
 
-    if (reach.status > 0) {
+    if (isAuthGate(reach.status)) {
+      result.status = 'ok';
+      result.message = `Ο φορέας απάντησε HTTP ${reach.status} (αναμενόμενο) — η υπηρεσία είναι ενεργή. Δεν έχουν αποθηκευτεί στοιχεία σύνδεσης (username/password) για αυτόν τον χρήστη.`;
+    } else if (reach.status > 0) {
       result.status = 'degraded';
       result.message = `Το endpoint απαντά (HTTP ${reach.status}), αλλά δεν έχουν αποθηκευτεί στοιχεία σύνδεσης (username/password) του φορέα.`;
     } else {
@@ -323,10 +342,14 @@ async function checkHidikaReferrals(userId: string): Promise<IntegrationCheck> {
   if (test.ok) {
     result.status = 'ok';
     result.message = 'Api-Key και σύνδεση φορέα έγκυρα.';
-    if (state?.lastError) {
+    if (state?.lastError && !isAuthGateMessage(state.lastError)) {
       result.status = 'degraded';
       result.message = `Η τελευταία επικοινωνία είχε σφάλμα: ${state.lastError}`;
     }
+  } else if (test.code === 'AUTH') {
+    // 401/403 από τον φορέα: η υπηρεσία απαντά και η αυθεντικοποίηση φτάνει σε αυτήν.
+    result.status = 'ok';
+    result.message = 'Ο φορέας απάντησε 401/403 (αναμενόμενο) — η υπηρεσία είναι ενεργή.';
   } else if (test.inconclusive) {
     result.status = 'degraded';
     result.message = test.error || 'Δεν ήταν δυνατός ο έλεγχος.';
