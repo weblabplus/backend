@@ -1169,6 +1169,337 @@ async function checkRenderBackend(): Promise<IntegrationCheck> {
   return result;
 }
 
+async function checkRenderAstra(): Promise<IntegrationCheck> {
+  const result = baseResult(
+    'render-astra',
+    'Render — ASTRA',
+    'Εφαρμογές',
+    'ASTRA analyzer gateway (ASTM E1394 / HL7 MLLP) σε Render: deployments και health endpoint.',
+    'https://dashboard.render.com'
+  );
+
+  const token = (process.env.RENDER_API_KEY || '').trim();
+  const serviceId = (
+    process.env.RENDER_ASTRA_SERVICE_ID ||
+    process.env.ASTRA_RENDER_SERVICE_ID ||
+    ''
+  ).trim();
+  const healthUrl = (
+    process.env.ASTRA_HEALTH_URL || 'https://astra-n7lq.onrender.com/health'
+  ).trim();
+
+  result.config = [
+    { label: 'Πλατφόρμα', value: 'Render' },
+    { label: 'Service', value: serviceId || '(ορίστε RENDER_ASTRA_SERVICE_ID)' },
+    { label: 'Health URL', value: healthUrl },
+    { label: 'Api-Key', value: token ? mask(token) : '(κενό)' },
+  ];
+
+  // Το /health του ASTRA εξαιρείται από το x-api-key, οπότε αρκεί για έλεγχο ζωτικότητας.
+  // Μεγαλύτερο timeout: στο Render free plan το service κάνει spin-down και το πρώτο
+  // αίτημα (cold start) μπορεί να αργήσει αρκετά.
+  const healthTimeoutMs = Number(process.env.ASTRA_HEALTH_TIMEOUT_MS) || 25_000;
+  const healthStarted = Date.now();
+  const healthRes = await probe(healthUrl, { method: 'GET' }, healthTimeoutMs);
+  const healthLatency = Date.now() - healthStarted;
+  const healthOk = healthRes.ok && healthRes.data?.ok !== false;
+
+  const healthUsage: IntegrationUsageItem[] = [
+    {
+      label: 'Health endpoint',
+      value: healthOk ? 'OK' : healthRes.error ? 'Μη προσβάσιμο' : `HTTP ${healthRes.status}`,
+      hint: healthRes.error || undefined,
+    },
+    { label: 'Απόκριση health', value: `${healthLatency} ms` },
+  ];
+
+  result.latencyMs = healthLatency;
+
+  if (!token) {
+    result.usage = healthUsage;
+    result.status = healthOk ? 'degraded' : 'not_configured';
+    result.message = healthOk
+      ? `Το gateway απαντά (${healthLatency} ms), αλλά δεν έχει οριστεί RENDER_API_KEY για τον έλεγχο του Render service.`
+      : 'Δεν έχει οριστεί RENDER_API_KEY — το health endpoint δεν απαντά.';
+    return result;
+  }
+
+  if (!serviceId) {
+    result.usage = healthUsage;
+    result.status = healthOk ? 'degraded' : 'error';
+    result.message = healthOk
+      ? 'Το gateway απαντά, αλλά δεν έχει οριστεί RENDER_ASTRA_SERVICE_ID (Render dashboard → Service ID).'
+      : 'Δεν έχει οριστεί RENDER_ASTRA_SERVICE_ID (Render dashboard → Service ID).';
+    return result;
+  }
+
+  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+
+  // Υποστήριξη και ονόματος (π.χ. «astra») εκτός από srv-... id.
+  let resolvedServiceId = serviceId;
+
+  if (!serviceId.startsWith('srv-')) {
+    const listRes = await probe('https://api.render.com/v1/services?limit=100', { headers });
+
+    if (listRes.ok && Array.isArray(listRes.data)) {
+      const match = listRes.data
+        .map((item: any) => item?.service ?? item)
+        .find((item: any) => item?.name === serviceId);
+
+      if (match?.id) {
+        resolvedServiceId = match.id;
+        result.config.push({ label: 'Service ID', value: resolvedServiceId });
+      }
+    }
+  }
+
+  const serviceRes = await probe(
+    `https://api.render.com/v1/services/${encodeURIComponent(resolvedServiceId)}`,
+    { headers }
+  );
+
+  if (!serviceRes.ok) {
+    result.usage = healthUsage;
+    if (serviceRes.status === 404) {
+      result.status = 'error';
+      result.message = `Δεν βρέθηκε service «${serviceId}» στο Render (HTTP 404).`;
+      return result;
+    }
+
+    result.status = 'error';
+    result.message =
+      serviceRes.status === 401 || serviceRes.status === 403
+        ? `Μη έγκυρο RENDER_API_KEY (HTTP ${serviceRes.status}).`
+        : describeHttpFailure(serviceRes);
+    return result;
+  }
+
+  const service = serviceRes.data || {};
+  const details = service.serviceDetails || {};
+  const deploysRes = await probe(
+    `https://api.render.com/v1/services/${encodeURIComponent(resolvedServiceId)}/deploys?limit=5`,
+    { headers }
+  );
+
+  const deploys: any[] = Array.isArray(deploysRes.data)
+    ? deploysRes.data.map((item: any) => item?.deploy ?? item)
+    : [];
+
+  const latest = deploys[0];
+
+  const usage: IntegrationUsageItem[] = [
+    { label: 'Service', value: service.name || serviceId },
+    {
+      label: 'Κατάσταση',
+      value: service.suspended === 'suspended' ? 'Σε αναστολή' : 'Ενεργό',
+      hint: details.plan ? `Πλάνο: ${details.plan}` : undefined,
+    },
+  ];
+
+  if (details.region) usage.push({ label: 'Region', value: String(details.region) });
+  if (details.numInstances !== undefined) {
+    usage.push({ label: 'Instances', value: String(details.numInstances) });
+  }
+
+  if (latest) {
+    const created = latest.createdAt ? new Date(latest.createdAt) : null;
+    usage.push({
+      label: 'Τελευταίο deploy',
+      value: latest.status || '—',
+      hint: created ? created.toLocaleString('el-GR') : undefined,
+    });
+  }
+
+  usage.push(...healthUsage);
+  result.usage = usage;
+
+  const latestFailed =
+    latest && ['build_failed', 'update_failed', 'canceled', 'deactivated'].includes(String(latest.status));
+
+  if (service.suspended === 'suspended') {
+    result.status = 'degraded';
+    result.message = 'Η υπηρεσία ASTRA είναι σε αναστολή (suspended) στο Render.';
+  } else if (latestFailed) {
+    result.status = 'degraded';
+    result.message = `Το τελευταίο deploy ολοκληρώθηκε με κατάσταση «${latest.status}».`;
+  } else if (!healthOk) {
+    result.status = 'degraded';
+    result.message =
+      healthRes.status === 0
+        ? `Το Render service είναι ενεργό, αλλά το health endpoint δεν απάντησε εντός ${Math.round(
+            healthTimeoutMs / 1000
+          )}s (πιθανό cold start σε free plan).`
+        : `Το Render service είναι ενεργό, αλλά το health endpoint απέτυχε: ${describeHttpFailure(
+            healthRes
+          )}`;
+  } else {
+    result.status = 'ok';
+    result.message = `Η υπηρεσία είναι ενεργή · health OK (${healthLatency} ms).`;
+  }
+
+  return result;
+}
+
+// ── ngrok (τοπικός agent API + endpoints) ──
+
+interface NgrokTunnel {
+  name?: string;
+  proto?: string;
+  public_url?: string;
+  config?: { addr?: string };
+  metrics?: { conns?: { count?: number; gauge?: number; rate1?: number } };
+}
+
+async function checkNgrok(): Promise<IntegrationCheck> {
+  const result = baseResult(
+    'ngrok',
+    'ngrok',
+    'Υπηρεσίες',
+    'Τοπικός ngrok agent: health και ενεργά endpoints (tunnels) για δημόσια πρόσβαση σε listeners του ASTRA.',
+    'https://dashboard.ngrok.com'
+  );
+
+  const agentUrl = (process.env.NGROK_API_URL || 'http://127.0.0.1:4040').trim().replace(/\/+$/, '');
+  const authtoken = (process.env.NGROK_AUTHTOKEN || '').trim();
+  const apiKey = (process.env.NGROK_API_KEY || '').trim();
+  const cloudUrl = (process.env.NGROK_CLOUD_API_URL || 'https://api.ngrok.com')
+    .trim()
+    .replace(/\/+$/, '');
+
+  result.config = [
+    { label: 'Agent API', value: agentUrl },
+    { label: 'Authtoken', value: authtoken ? mask(authtoken) : '(κενό)' },
+    { label: 'API key (cloud)', value: apiKey ? mask(apiKey) : '(κενό)' },
+  ];
+
+  // 1) Τοπικός agent: /api/status (health) + /api/tunnels (endpoints)
+  const statusRes = await probe(`${agentUrl}/api/status`, { method: 'GET' }, 4_000);
+  const tunnelsRes = await probe(`${agentUrl}/api/tunnels`, { method: 'GET' }, 4_000);
+
+  result.latencyMs = statusRes.latencyMs;
+
+  const agentReachable = statusRes.status > 0 || tunnelsRes.status > 0;
+  const agentStatus = statusRes.ok ? String(statusRes.data?.status || '') : '';
+  const agentVersion = statusRes.data?.agent_version
+    ? String(statusRes.data.agent_version)
+    : '';
+  const legs: any[] = Array.isArray(statusRes.data?.session?.legs)
+    ? statusRes.data.session.legs
+    : [];
+  const tunnels: NgrokTunnel[] = Array.isArray(tunnelsRes.data?.tunnels)
+    ? tunnelsRes.data.tunnels
+    : [];
+
+  const usage: IntegrationUsageItem[] = [];
+
+  if (agentReachable) {
+    const leg = legs[0];
+    const legHint = leg
+      ? `${leg.region || '—'}${leg.latency ? ` · ${leg.latency}` : ''}`
+      : undefined;
+
+    usage.push({
+      label: 'Agent',
+      value: agentStatus || 'online',
+      hint: `v${agentVersion || '—'}${legHint ? ` · ${legHint}` : ''}`,
+    });
+    usage.push({ label: 'Endpoints', value: String(tunnels.length) });
+
+    tunnels.forEach((tunnel, index) => {
+      const addr = tunnel.config?.addr || '—';
+      const conns = tunnel.metrics?.conns?.count;
+      usage.push({
+        label: `Endpoint ${index + 1}`,
+        value: tunnel.public_url || '—',
+        hint: `→ ${addr}${conns !== undefined ? ` · ${conns} συνδέσεις` : ''}`,
+      });
+    });
+  }
+
+  // 2) Έλεγχος authtoken (το cloud API απορρίπτει authtoken με ERR_NGROK_206 —
+  //    αυτό επιβεβαιώνει ότι το token είναι υπαρκτό· 401/403 σημαίνει άκυρο/ανακληθέν).
+  let tokenState: 'valid' | 'invalid' | 'unknown' | 'none' = 'none';
+
+  if (authtoken) {
+    const tokenRes = await probe(
+      `${cloudUrl}/tunnels?limit=1`,
+      {
+        headers: { Authorization: `Bearer ${authtoken}`, 'Ngrok-Version': '2' },
+      },
+      8_000
+    );
+
+    if (
+      tokenRes.ok ||
+      (tokenRes.status === 400 && tokenRes.data?.error_code === 'ERR_NGROK_206')
+    ) {
+      tokenState = 'valid';
+    } else if (tokenRes.status === 401 || tokenRes.status === 403) {
+      tokenState = 'invalid';
+    } else {
+      tokenState = 'unknown';
+    }
+
+    usage.push({
+      label: 'Authtoken',
+      value:
+        tokenState === 'valid'
+          ? 'Έγκυρο'
+          : tokenState === 'invalid'
+            ? 'Μη έγκυρο'
+            : 'Δεν ελέγχθηκε',
+    });
+  }
+
+  // 3) Προαιρετικά: cloud endpoints με API key (δουλεύει και εκτός τοπικού μηχανήματος)
+  let cloudEndpoints: any[] = [];
+
+  if (apiKey) {
+    const endpointsRes = await probe(`${cloudUrl}/endpoints?limit=50`, {
+      headers: { Authorization: `Bearer ${apiKey}`, 'Ngrok-Version': '2' },
+    });
+
+    if (endpointsRes.ok && Array.isArray(endpointsRes.data?.endpoints)) {
+      cloudEndpoints = endpointsRes.data.endpoints;
+      usage.push({ label: 'Cloud endpoints', value: String(cloudEndpoints.length) });
+    }
+  }
+
+  result.usage = usage;
+
+  const agentOnline = agentReachable && agentStatus === 'online';
+
+  if (agentOnline) {
+    if (tokenState === 'invalid') {
+      result.status = 'degraded';
+      result.message = 'Ο ngrok agent είναι online, αλλά το NGROK_AUTHTOKEN απορρίφθηκε (401/403).';
+    } else {
+      result.status = 'ok';
+      result.message =
+        `Ο ngrok agent είναι online (v${agentVersion || '—'}) · ` +
+        (tunnels.length === 1
+          ? '1 ενεργό endpoint.'
+          : `${tunnels.length} ενεργά endpoints.`);
+    }
+  } else if (agentReachable) {
+    result.status = 'degraded';
+    result.message = `Ο ngrok agent απαντά, αλλά η κατάστασή του είναι «${agentStatus || 'άγνωστη'}».`;
+  } else if (cloudEndpoints.length > 0) {
+    result.status = 'ok';
+    result.message = `Το cloud API του ngrok επιστρέφει ${cloudEndpoints.length} endpoint(s) — ο τοπικός agent δεν είναι προσβάσιμος από το backend.`;
+  } else if (tokenState === 'invalid') {
+    result.status = 'error';
+    result.message = 'Το NGROK_AUTHTOKEN απορρίφθηκε (401/403) και ο τοπικός ngrok agent δεν είναι προσβάσιμος.';
+  } else {
+    result.status = 'degraded';
+    result.message =
+      `Δεν βρέθηκε τοπικός ngrok agent στο ${agentUrl} — ` +
+      'ο agent τρέχει μόνο στο μηχάνημα όπου ξεκινά (τοπικά).';
+  }
+
+  return result;
+}
+
 // ── Public API ──
 
 const CHECKS: Array<(userId: string) => Promise<IntegrationCheck>> = [
@@ -1194,6 +1525,7 @@ const CHECKS: Array<(userId: string) => Promise<IntegrationCheck>> = [
       'VERCEL_ADMIN_PROJECT'
     ),
   () => checkRenderBackend(),
+  () => checkRenderAstra(),
   checkHidikaResults,
   checkHidikaReferrals,
   checkMicroanalysiInvoice,
@@ -1202,6 +1534,7 @@ const CHECKS: Array<(userId: string) => Promise<IntegrationCheck>> = [
   userId =>
     checkMicroanalysiEndpoint('results', 'Microanalysi — Αποτελέσματα', 'Λήψη/αποστολή αποτελεσμάτων με το Microanalysi.'),
   () => checkGoogleNews(),
+  () => checkNgrok(),
   () => checkHapio(),
   () => checkBrevo(),
   () => checkStripe(),
