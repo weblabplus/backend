@@ -332,3 +332,21 @@ CREATE INDEX IF NOT EXISTS idx_appointments_scheduled_at ON appointments(schedul
 CREATE INDEX IF NOT EXISTS idx_appointments_status ON appointments(status);
 CREATE INDEX IF NOT EXISTS idx_appointments_visit ON appointments(visit_id);
 CREATE INDEX IF NOT EXISTS idx_appointments_hapio_booking ON appointments((data->>'hapioBookingId'));
+
+-- ============================================================
+-- Referral attachments (PDF files attached to a referral)
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS referral_attachments (
+  id          TEXT PRIMARY KEY,
+  referral_id TEXT NOT NULL,
+  file_name   TEXT NOT NULL,
+  mime_type   TEXT NOT NULL DEFAULT 'application/pdf',
+  size_bytes  INTEGER NOT NULL DEFAULT 0,
+  content     BYTEA NOT NULL,
+  doctor_id   TEXT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_referral_attachments_referral ON referral_attachments(referral_id);
+

@@ -1005,11 +1005,12 @@ export class DbService {
 
   async deleteReferral(id: string): Promise<void> {
     if (!this.pool) return;
-    // Cascade: διαγραφή των εξετάσεων του παραπεμπτικού
+    // Cascade: διαγραφή των εξετάσεων και των επισυναπτόμενων του παραπεμπτικού
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       await client.query('DELETE FROM exams WHERE referral_id = $1', [id]);
+      await client.query('DELETE FROM referral_attachments WHERE referral_id = $1', [id]);
       await client.query('DELETE FROM referrals WHERE id = $1', [id]);
       await client.query('COMMIT');
     } catch (err) {
@@ -1018,6 +1019,71 @@ export class DbService {
     } finally {
       client.release();
     }
+  }
+
+  // ── Επισυναπτόμενα παραπεμπτικού (PDF) ──
+
+  async listReferralAttachments(referralId: string): Promise<ReferralAttachment[]> {
+    if (!this.pool) return [];
+    const res = await this.pool.query(
+      `SELECT id, referral_id, file_name, mime_type, size_bytes, created_at
+       FROM referral_attachments WHERE referral_id = $1 ORDER BY created_at DESC`,
+      [referralId]
+    );
+    return res.rows.map(rowToReferralAttachment);
+  }
+
+  async getReferralAttachment(id: string): Promise<ReferralAttachmentWithContent | null> {
+    if (!this.pool) return null;
+    const res = await this.pool.query(
+      `SELECT id, referral_id, file_name, mime_type, size_bytes, content, created_at
+       FROM referral_attachments WHERE id = $1`,
+      [id]
+    );
+    if (res.rows.length === 0) return null;
+    const row = res.rows[0];
+    return {
+      ...rowToReferralAttachment(row),
+      content: row.content as Buffer,
+    };
+  }
+
+  async saveReferralAttachment(attachment: ReferralAttachmentInput): Promise<ReferralAttachment> {
+    if (!this.pool) {
+      return {
+        id: attachment.id,
+        referralId: attachment.referralId,
+        fileName: attachment.fileName,
+        mimeType: attachment.mimeType,
+        sizeBytes: attachment.sizeBytes,
+        createdAt: new Date().toISOString(),
+      };
+    }
+    const res = await this.pool.query(
+      `INSERT INTO referral_attachments
+         (id, referral_id, file_name, mime_type, size_bytes, content, doctor_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+       RETURNING id, referral_id, file_name, mime_type, size_bytes, created_at`,
+      [
+        attachment.id,
+        attachment.referralId,
+        attachment.fileName,
+        attachment.mimeType,
+        attachment.sizeBytes,
+        attachment.content,
+        attachment.doctorId || null,
+      ]
+    );
+    return rowToReferralAttachment(res.rows[0]);
+  }
+
+  async deleteReferralAttachment(referralId: string, attachmentId: string): Promise<boolean> {
+    if (!this.pool) return false;
+    const res = await this.pool.query(
+      'DELETE FROM referral_attachments WHERE id = $1 AND referral_id = $2',
+      [attachmentId, referralId]
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
   // ============================================================
@@ -2326,6 +2392,41 @@ function rowToReferenceCenter(row: any): ReferenceCenter {
     protocol: String(row.protocol || 'slis'),
     config: row.config || {},
     active: Boolean(row.active),
+  };
+}
+
+/** Επισυναπτόμενο (PDF) παραπεμπτικού */
+export interface ReferralAttachment {
+  id: string;
+  referralId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface ReferralAttachmentWithContent extends ReferralAttachment {
+  content: Buffer;
+}
+
+export interface ReferralAttachmentInput {
+  id: string;
+  referralId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  content: Buffer;
+  doctorId?: string;
+}
+
+function rowToReferralAttachment(row: any): ReferralAttachment {
+  return {
+    id: String(row.id),
+    referralId: String(row.referral_id),
+    fileName: String(row.file_name),
+    mimeType: String(row.mime_type || 'application/pdf'),
+    sizeBytes: Number(row.size_bytes) || 0,
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
   };
 }
 

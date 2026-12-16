@@ -112,6 +112,8 @@ import {
 
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+/** Upload επισυναπτόμενων παραπεμπτικού (PDF) — έως 20MB */
+const uploadPdf = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 const mlEngine = new MLEngine();
 
 /** Πραγματική εξωτερική IP του χρήστη (για το header X-DOCTOR-IP του φορέα) */
@@ -2717,6 +2719,163 @@ app.put('/api/referrals/:id', authMiddleware(), async (req: Request, res: Respon
     res.status(500).json({ error: error.message });
   }
 });
+
+// ============================================================
+// REFERRAL ATTACHMENTS — επισυναπτόμενα PDF παραπεμπτικού
+// ============================================================
+
+/**
+ * Multer αποκωδικοποιεί τα ονόματα αρχείων ως latin1 σε ορισμένους clients.
+ * Επιχειρούμε επανα-αποκωδικοποίηση σε UTF-8 μόνο όταν αυτό βγάζει έγκυρο
+ * αποτέλεσμα (π.χ. ελληνικά ονόματα αρχείων).
+ */
+function decodeUploadFileName(name: string): string {
+  const raw = String(name || '').trim();
+  if (!raw) return '';
+  const base = raw.split(/[\\/]/).pop() || raw;
+  if (!/[^\x00-\x7F]/.test(base)) return base;
+  try {
+    const decoded = Buffer.from(base, 'latin1').toString('utf8');
+    if (decoded && !decoded.includes('\ufffd')) return decoded;
+  } catch {
+    /* ignore */
+  }
+  return base;
+}
+
+/** Λίστα επισυναπτόμενων παραπεμπτικού */
+app.get('/api/referrals/:id/attachments', authMiddleware(), async (req: Request, res: Response) => {
+  try {
+    const referral = await dbService.getReferral(req.params.id);
+    if (!referral) {
+      res.status(404).json({ error: 'Το παραπεμπτικό δεν βρέθηκε' });
+      return;
+    }
+    const attachments = await dbService.listReferralAttachments(req.params.id);
+    res.json({ attachments });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** Ανέβασμα PDF επισυναπτόμενου σε παραπεμπτικό */
+app.post(
+  '/api/referrals/:id/attachments',
+  authMiddleware(),
+  (req: Request, res: Response, next: NextFunction) => {
+    uploadPdf.single('file')(req, res, (err: any) => {
+      if (err) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({
+            error: 'Το αρχείο υπερβαίνει το μέγιστο μέγεθος (20MB)',
+            code: 'FILE_TOO_LARGE',
+          });
+          return;
+        }
+        res.status(400).json({
+          error: err.message || 'Σφάλμα ανεβάσματος αρχείου',
+          code: 'UPLOAD_ERROR',
+        });
+        return;
+      }
+      next();
+    });
+  },
+  async (req: Request, res: Response) => {
+    try {
+      const referral = await dbService.getReferral(req.params.id);
+      if (!referral) {
+        res.status(404).json({ error: 'Το παραπεμπτικό δεν βρέθηκε' });
+        return;
+      }
+
+      const file = req.file;
+      if (!file || !file.buffer || file.size === 0) {
+        res.status(400).json({ error: 'Δεν βρέθηκε αρχείο', code: 'NO_FILE' });
+        return;
+      }
+
+      const fileName = decodeUploadFileName(file.originalname) || 'attachment.pdf';
+      const isPdfName = /\.pdf$/i.test(fileName);
+      const isPdfMime = ['application/pdf', 'application/x-pdf'].includes(
+        String(file.mimetype || '').toLowerCase()
+      );
+      const hasPdfMagic = file.buffer.length >= 5 && file.buffer.subarray(0, 5).toString('latin1') === '%PDF-';
+      if (!hasPdfMagic || (!isPdfName && !isPdfMime)) {
+        res.status(400).json({
+          error: 'Επιτρέπονται μόνο αρχεία PDF',
+          code: 'NOT_PDF',
+        });
+        return;
+      }
+
+      const attachment = await dbService.saveReferralAttachment({
+        id: `ratt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        referralId: referral.id,
+        fileName: fileName.slice(0, 200),
+        mimeType: 'application/pdf',
+        sizeBytes: file.size,
+        content: file.buffer,
+        doctorId: req.user?.uid,
+      });
+
+      res.status(201).json({
+        message: `Το αρχείο «${attachment.fileName}» ανέβηκε επιτυχώς`,
+        attachment,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+/** Λήψη/προβολή περιεχομένου επισυναπτόμενου (inline PDF) */
+app.get(
+  '/api/referrals/:id/attachments/:attachmentId',
+  authMiddleware(),
+  async (req: Request, res: Response) => {
+    try {
+      const attachment = await dbService.getReferralAttachment(req.params.attachmentId);
+      if (!attachment || attachment.referralId !== req.params.id) {
+        res.status(404).json({ error: 'Το επισυναπτόμενο δεν βρέθηκε' });
+        return;
+      }
+
+      const safeAsciiName = attachment.fileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, "'");
+      res.setHeader('Content-Type', attachment.mimeType || 'application/pdf');
+      res.setHeader('Content-Length', String(attachment.content.length));
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="${safeAsciiName}"; filename*=UTF-8''${encodeURIComponent(attachment.fileName)}`
+      );
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.end(attachment.content);
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
+
+/** Διαγραφή επισυναπτόμενου */
+app.delete(
+  '/api/referrals/:id/attachments/:attachmentId',
+  authMiddleware(),
+  async (req: Request, res: Response) => {
+    try {
+      const deleted = await dbService.deleteReferralAttachment(
+        req.params.id,
+        req.params.attachmentId
+      );
+      if (!deleted) {
+        res.status(404).json({ error: 'Το επισυναπτόμενο δεν βρέθηκε' });
+        return;
+      }
+      res.json({ message: 'Το επισυναπτόμενο διαγράφηκε επιτυχώς' });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+);
 
 // ============================================================
 // LAB RESULTS — «Καταχώρηση Εργαστηριακών Αποτελεσμάτων» (ΗΔΙΚΑ)
