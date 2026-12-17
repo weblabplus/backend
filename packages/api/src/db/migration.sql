@@ -238,6 +238,10 @@ CREATE INDEX IF NOT EXISTS "user_legacyUid_idx" ON neon_auth."user" ("legacyUid"
 -- Πρόσθετα πεδία σε περίπτωση που το neon_auth δημιουργήθηκε από το Neon Auth
 ALTER TABLE neon_auth."user" ADD COLUMN IF NOT EXISTS "role" TEXT DEFAULT 'doctor';
 ALTER TABLE neon_auth."user" ADD COLUMN IF NOT EXISTS "legacyUid" TEXT;
+-- Προτίμηση γλώσσας διεπαφής (el = Ελληνικά [προεπιλογή], en = English)
+ALTER TABLE neon_auth."user" ADD COLUMN IF NOT EXISTS "language" TEXT NOT NULL DEFAULT 'el';
+-- Προτίμηση θέματος διεπαφής (light = Φωτεινό [προεπιλογή], dark = Σκοτεινό, system = Συστήματος)
+ALTER TABLE neon_auth."user" ADD COLUMN IF NOT EXISTS "theme" TEXT NOT NULL DEFAULT 'light';
 -- ============================================================
 -- Reference Centers (Κέντρα Αναφοράς) — SLIS / Infomed XML
 -- Αποστολή εξετάσεων παραπεμπτικού σε εξωτερικό κέντρο.

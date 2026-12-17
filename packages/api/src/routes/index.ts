@@ -553,20 +553,54 @@ app.post('/api/auth/refresh', authMiddleware(), async (req: Request, res: Respon
 /** Ενημέρωση προφίλ χρήστη */
 app.put('/api/auth/profile', authMiddleware(), async (req: Request, res: Response) => {
   try {
-    const { displayName } = req.body;
+    const { displayName, language, theme } = req.body;
+    const updates: { displayName?: string; language?: string; theme?: string } = {};
 
-    if (!displayName || typeof displayName !== 'string' || displayName.trim().length < 2) {
+    if (displayName !== undefined) {
+      if (typeof displayName !== 'string' || displayName.trim().length < 2) {
+        res.status(400).json({
+          error: 'Το όνομα πρέπει να έχει τουλάχιστον 2 χαρακτήρες',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+      updates.displayName = displayName.trim();
+    }
+
+    if (language !== undefined) {
+      if (language !== 'el' && language !== 'en') {
+        res.status(400).json({
+          error: 'Μη έγκυρη γλώσσα (επιτρέπονται: el, en)',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+      updates.language = language;
+    }
+
+    if (theme !== undefined) {
+      if (theme !== 'light' && theme !== 'dark' && theme !== 'system') {
+        res.status(400).json({
+          error: 'Μη έγκυρο θέμα (επιτρέπονται: light, dark, system)',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+      updates.theme = theme;
+    }
+
+    if (Object.keys(updates).length === 0) {
       res.status(400).json({
-        error: 'Το όνομα πρέπει να έχει τουλάχιστον 2 χαρακτήρες',
+        error: 'Δεν δόθηκαν πεδία προς ενημέρωση',
         code: 'VALIDATION_ERROR',
       });
       return;
     }
 
-    // Ενημέρωση ονόματος στον πίνακα "user" (κοινό πεδίο με το Better Auth)
+    // Ενημέρωση προφίλ στον πίνακα "user" (κοινά πεδία με το Better Auth)
     const updated = await dbService.updateUserProfile(
       req.user!.authUserId || req.user!.uid,
-      { displayName: displayName.trim() }
+      updates
     );
 
     res.json({

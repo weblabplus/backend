@@ -20,6 +20,10 @@ export interface AuthUser {
   email: string;
   displayName?: string;
   role: 'doctor' | 'lab_technician' | 'admin';
+  /** Προτίμηση γλώσσας διεπαφής (default 'el') */
+  language?: 'el' | 'en';
+  /** Προτίμηση θέματος διεπαφής (default 'light') */
+  theme?: 'light' | 'dark' | 'system';
   createdAt: string;
   /** Έχει αποθηκευμένα στοιχεία σύνδεσης ΗΔΥΚΑ (e-Prescription); */
   hasEfulfillment?: boolean;
@@ -199,6 +203,8 @@ export class DbService {
       email: row.email,
       displayName: row.name,
       role: row.role || 'doctor',
+      language: row.language === 'en' ? 'en' : 'el',
+      theme: row.theme === 'dark' || row.theme === 'system' ? row.theme : 'light',
       createdAt: row.createdAt?.toISOString?.() || row.createdAt,
       hasEfulfillment: Boolean(row.hasEfulfillment),
       efulfillmentUsername: row.efulfillmentUsername ?? null,
@@ -208,7 +214,7 @@ export class DbService {
   }
 
   private static readonly USER_COLUMNS =
-    'id, email, name, role, "legacyUid", "createdAt"';
+    'id, email, name, role, language, theme, "legacyUid", "createdAt"';
 
   private static isUuid(value: string): boolean {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
@@ -266,7 +272,7 @@ export class DbService {
 
   async updateUserProfile(
     uid: string,
-    updates: { displayName?: string; role?: string }
+    updates: { displayName?: string; role?: string; language?: string; theme?: string }
   ): Promise<AuthUser | null> {
     if (!this.pool) return null;
     const setClauses: string[] = ['"updatedAt" = NOW()'];
@@ -280,6 +286,14 @@ export class DbService {
     if (updates.role !== undefined) {
       setClauses.push(`role = $${idx++}`);
       values.push(updates.role);
+    }
+    if (updates.language !== undefined) {
+      setClauses.push(`language = $${idx++}`);
+      values.push(updates.language);
+    }
+    if (updates.theme !== undefined) {
+      setClauses.push(`theme = $${idx++}`);
+      values.push(updates.theme);
     }
 
     const res = await this.pool.query(
