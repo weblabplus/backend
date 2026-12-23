@@ -14,16 +14,25 @@ export class TrendAnalyzer {
    * Ανάλυση τάσης για ένα test
    */
   analyzeSingleTrend(current: LabResult, historical: LabResult[]): TrendAnalysis {
-    const sorted = [...historical].sort(
-      (a, b) => new Date(b.collectionDate).getTime() - new Date(a.collectionDate).getTime()
-    );
+    const sorted = historical
+      .filter(h => h.id !== current.id && Number.isFinite(h.value))
+      .sort((a, b) => {
+        const ta = new Date(a.collectionDate || (a as any).reportedDate || '').getTime();
+        const tb = new Date(b.collectionDate || (b as any).reportedDate || '').getTime();
+        if (!Number.isFinite(ta) || !Number.isFinite(tb)) return 0;
+        return tb - ta;
+      });
 
     const previous = sorted.length > 0 ? sorted[0] : undefined;
     let changePercent: number | undefined;
     let direction: TrendAnalysis['direction'] = 'stable';
 
     if (previous) {
-      changePercent = ((current.value - previous.value) / previous.value) * 100;
+      changePercent = previous.value !== 0
+        ? ((current.value - previous.value) / Math.abs(previous.value)) * 100
+        : current.value === 0
+          ? 0
+          : 100 * Math.sign(current.value);
 
       if (Math.abs(changePercent) >= this.significantChangeThreshold) {
         direction = changePercent > 0 ? 'increasing' : 'decreasing';
@@ -68,8 +77,14 @@ export class TrendAnalyzer {
   analyzeTrends(currentResults: LabResult[], historicalResults: Record<string, LabResult[]>): TrendAnalysis[] {
     const trends: TrendAnalysis[] = [];
 
+    const normalizedHistory: Record<string, LabResult[]> = {};
+    for (const [code, list] of Object.entries(historicalResults || {})) {
+      normalizedHistory[code.toUpperCase()] = list;
+    }
+
     for (const result of currentResults) {
-      const history = historicalResults[result.test.code] || [];
+      if (!Number.isFinite(result.value)) continue;
+      const history = normalizedHistory[result.test.code.toUpperCase()] || [];
       trends.push(this.analyzeSingleTrend(result, history));
     }
 

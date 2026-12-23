@@ -67,6 +67,10 @@ import {
   isDocumentsApiConfigured,
 } from '../services/documents-sync.service';
 import {
+  analyzeReferralResults,
+  ReferralAnalysisError,
+} from '../services/referral-analysis.service';
+import {
   createFinanceCheckoutSession,
   retrieveFinanceCheckoutSession,
   getPaymentReceiptUrl,
@@ -4732,6 +4736,21 @@ app.post('/api/referrals/:id/reference-center/fetch-results', authMiddleware(), 
       error: error?.message || 'Σφάλμα άντλησης αποτελεσμάτων από το κέντρο',
       code: code || 'FETCH_FAILED',
     });
+  }
+});
+
+/**
+ * GET /api/referrals/:id/analysis — ανάλυση αποτελεσμάτων παραπεμπτικού
+ * (rule-based flags, trends, anomalies, patterns)
+ */
+app.get('/api/referrals/:id/analysis', authMiddleware(), async (req: Request, res: Response) => {
+  try {
+    const analysis = await analyzeReferralResults(req.params.id);
+    res.json(analysis);
+  } catch (error: any) {
+    const status =
+      error instanceof ReferralAnalysisError && error.code === 'REFERRAL_NOT_FOUND' ? 404 : 500;
+    res.status(status).json({ error: error?.message || 'Σφάλμα ανάλυσης αποτελεσμάτων' });
   }
 });
 

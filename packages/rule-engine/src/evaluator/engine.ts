@@ -40,8 +40,10 @@ export class RuleEngine {
    * Ανάλυση ενός LabResult για έναν ασθενή
    */
   analyzeResult(result: LabResult, patient: Patient): AnalysisResult {
-    const range = referenceRangeManager.getRangeForPatient(result.test.code, patient)
-      || result.referenceRange;
+    // Το εύρος που δίνεται μαζί με το αποτέλεσμα (π.χ. από το παραπεμπτικό/κέντρο)
+    // υπερισχύει των default τιμών — αλλιώς μπορεί να διαφέρουν οι μονάδες.
+    const range = result.referenceRange
+      || referenceRangeManager.getRangeForPatient(result.test.code, patient);
 
     let severity = result.severity;
     if (range && !result.severity) {
@@ -198,9 +200,17 @@ export class RuleEngine {
 
   // ===== PRIVATE METHODS =====
 
-  private evaluateSeverity(value: number, range: { low: number; high: number }): SeverityLevel {
+  private evaluateSeverity(
+    value: number,
+    range: { low: number; high: number; criticalLow?: number; criticalHigh?: number }
+  ): SeverityLevel {
+    if (range.criticalLow !== undefined && value <= range.criticalLow) return SeverityLevel.CRITICAL_LOW;
+    if (range.criticalHigh !== undefined && value >= range.criticalHigh) return SeverityLevel.CRITICAL_HIGH;
     if (value < range.low) return SeverityLevel.LOW;
     if (value > range.high) return SeverityLevel.HIGH;
+    const span = range.high - range.low || 1;
+    if (value <= range.low + span * 0.05) return SeverityLevel.BORDERLINE_LOW;
+    if (value >= range.high - span * 0.05) return SeverityLevel.BORDERLINE_HIGH;
     return SeverityLevel.NORMAL;
   }
 

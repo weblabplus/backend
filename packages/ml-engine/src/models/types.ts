@@ -37,14 +37,24 @@ export interface AnomalyResult {
   deviationPercent: number;
   severity: SeverityLevel;
   explanation: string;
+  /** Στατιστική μέθοδος που εντόπισε την απόκλιση */
+  method?: 'z-score' | 'reference-range' | 'iqr';
+  /** Στατιστική βαθμολογία (z-score / IQR distance) */
+  score?: number;
 }
 
 /** Pattern detection result */
 export interface PatternResult {
   type: string;
+  /** Ελληνική ετικέτα μοτίβου για εμφάνιση */
+  label?: string;
   description: string;
   confidence: number; // 0-1
   affectedTests: string[];
+  /** Εξετάσεις που πράγματι συνέβαλαν στο μοτίβο */
+  matchedTests?: string[];
+  /** Υψηλότερη σοβαρότητα μεταξύ των εξετάσεων που αντιστοίχισαν */
+  highestSeverity?: SeverityLevel;
   possibleConditions: string[];
   recommendations: string[];
 }

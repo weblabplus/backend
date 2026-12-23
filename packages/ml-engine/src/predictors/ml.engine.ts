@@ -48,9 +48,9 @@ export class MLEngine {
       trends = this.trendAnalyzer.analyzeTrends(currentResults, historicalResults);
     }
 
-    // Anomaly Detection
+    // Anomaly Detection (με ιστορικό για διαχρονικό z-score)
     if (this.config.enableAnomalyDetection) {
-      anomalies = this.anomalyDetector.detectAnomalies(currentResults);
+      anomalies = this.anomalyDetector.detectAnomalies(currentResults, historicalResults);
     }
 
     // Pattern Detection

@@ -50,7 +50,12 @@ export class ReferenceRangeManager {
    * Λήψη reference range προσαρμοσμένο στον ασθενή
    */
   getRangeForPatient(testCode: string, patient: Patient): ReferenceRange | undefined {
-    const baseRange = this.ranges.get(testCode.toUpperCase());
+    const code = testCode.toUpperCase();
+    const gender = patient?.gender ? String(patient.gender).toUpperCase() : '';
+    // Υποστήριξη gender-specific defaults (π.χ. HGB → HGB_MALE / HGB_FEMALE)
+    const baseRange =
+      this.ranges.get(code) ||
+      (gender ? this.ranges.get(`${code}_${gender}`) : undefined);
     if (!baseRange) return undefined;
 
     const age = calculateAge(patient.dateOfBirth);
@@ -87,12 +92,13 @@ export class ReferenceRangeManager {
    * Λήψη reference range με βάση το φύλο (για εξετάσεις όπως HGB, RBC)
    */
   getGenderSpecificRange(testCode: string, gender: Gender): ReferenceRange | undefined {
-    const genderKey = `${testCode}_${gender.toUpperCase()}`;
+    const code = testCode.toUpperCase();
+    const genderKey = `${code}_${String(gender).toUpperCase()}`;
     const genderRange = this.ranges.get(genderKey);
     if (genderRange) return genderRange;
 
-    // Fallback to base range
-    return this.ranges.get(testCode.toUpperCase());
+    // Fallback to base range (ή αντίστροφα: gender-specific για το base code)
+    return this.ranges.get(code);
   }
 
   /**

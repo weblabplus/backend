@@ -9,19 +9,27 @@ import { AnomalyResult } from '../models/types';
  */
 export class AnomalyDetector {
   private zScoreThreshold: number = 2.0; // 2 standard deviations
+  /** Το εύρος αναφοράς αντιστοιχεί σε ±2 SD (95% διάστημα) → SD ≈ span/4 */
+  private referenceRangeZThreshold: number = 2.5;
 
   /**
    * Εντοπισμός anomalies σε ένα σύνολο αποτελεσμάτων
+   * @param results Τρέχοντα αποτελέσματα
+   * @param historicalResults Ιστορικά αποτελέσματα ανά test code (για z-score διαχρονικά)
    */
-  detectAnomalies(results: LabResult[]): AnomalyResult[] {
+  detectAnomalies(
+    results: LabResult[],
+    historicalResults: Record<string, LabResult[]> = {}
+  ): AnomalyResult[] {
     const anomalies: AnomalyResult[] = [];
 
     // Group by category for contextual analysis
     const byCategory = this.groupByCategory(results);
 
-    for (const [category, categoryResults] of Object.entries(byCategory)) {
+    for (const categoryResults of Object.values(byCategory)) {
       for (const result of categoryResults) {
-        const anomaly = this.evaluateAnomaly(result, categoryResults);
+        if (!Number.isFinite(result.value)) continue;
+        const anomaly = this.evaluateAnomaly(result, categoryResults, historicalResults);
         if (anomaly) {
           anomalies.push(anomaly);
         }
@@ -63,31 +71,142 @@ export class AnomalyDetector {
     return (value - mean) / stdDev;
   }
 
-  private evaluateAnomaly(result: LabResult, contextResults: LabResult[]): AnomalyResult | null {
-    // Skip normal results for anomaly detection
-    if (result.severity === SeverityLevel.NORMAL) return null;
+  private evaluateAnomaly(
+    result: LabResult,
+    contextResults: LabResult[],
+    historicalResults: Record<string, LabResult[]>
+  ): AnomalyResult | null {
+    const value = result.value;
+    const valueStr = `${value}${result.unit ? ` ${result.unit}` : ''}`;
 
-    // Calculate z-score against context
-    const contextValues = contextResults.map(r => r.value);
-    const zScore = Math.abs(this.calculateZScore(result.value, contextValues));
+    // 1) Διαχρονικό z-score έναντι ιστορικού (αν υπάρχει επαρκές δείγμα)
+    const history = this.getHistoricalValues(result.test.code, historicalResults);
+    if (history.length >= 3) {
+      const z = Math.abs(this.calculateZScore(value, history));
+      if (z >= this.zScoreThreshold) {
+        const mean = this.mean(history);
+        const sd = this.calculateStdDev(history);
+        return {
+          testCode: result.test.code,
+          testName: result.test.name,
+          value,
+          expectedRange: {
+            low: +(mean - this.zScoreThreshold * sd).toFixed(2),
+            high: +(mean + this.zScoreThreshold * sd).toFixed(2),
+          },
+          deviationPercent: this.deviationPercent(value, mean),
+          severity: result.severity !== SeverityLevel.NORMAL ? result.severity : SeverityLevel.ABNORMAL,
+          method: 'z-score',
+          score: +z.toFixed(2),
+          explanation: `Η τιμή της ${result.test.name} (${valueStr}) αποκλίνει σημαντικά από το ιστορικό (z-score: ${z.toFixed(2)}).`,
+        };
+      }
+    }
 
-    if (zScore < this.zScoreThreshold) return null;
+    // 2) Απόκλιση από το εύρος αναφοράς (SD ≈ (high - low) / 4)
+    const range = result.referenceRange;
+    if (range && Number.isFinite(range.low) && Number.isFinite(range.high) && range.high > range.low) {
+      const mean = (range.low + range.high) / 2;
+      const sd = (range.high - range.low) / 4;
+      const z = sd > 0 ? Math.abs((value - mean) / sd) : 0;
+      if (z >= this.referenceRangeZThreshold) {
+        return {
+          testCode: result.test.code,
+          testName: result.test.name,
+          value,
+          expectedRange: { low: range.low, high: range.high },
+          deviationPercent: this.deviationPercent(value, mean),
+          severity: result.severity !== SeverityLevel.NORMAL ? result.severity : SeverityLevel.ABNORMAL,
+          method: 'reference-range',
+          score: +z.toFixed(2),
+          explanation: `Η τιμή της ${result.test.name} (${valueStr}) αποκλίνει σημαντικά από το εύρος αναφοράς (${range.low}–${range.high}) — στατιστική απόκλιση z: ${z.toFixed(2)}.`,
+        };
+      }
+    }
 
-    const mean = contextValues.reduce((a, b) => a + b, 0) / contextValues.length;
-    const deviationPercent = Math.abs(((result.value - mean) / mean) * 100);
+    // 3) z-score / IQR σε ομάδα εξετάσεων ίδιας κατηγορίας
+    const contextValues = contextResults
+      .map(r => r.value)
+      .filter(v => Number.isFinite(v));
+    if (contextValues.length >= 5) {
+      const z = Math.abs(this.calculateZScore(value, contextValues));
+      if (z >= this.zScoreThreshold) {
+        const mean = this.mean(contextValues);
+        const sd = this.calculateStdDev(contextValues);
+        return {
+          testCode: result.test.code,
+          testName: result.test.name,
+          value,
+          expectedRange: {
+            low: +(mean - this.zScoreThreshold * sd).toFixed(2),
+            high: +(mean + this.zScoreThreshold * sd).toFixed(2),
+          },
+          deviationPercent: this.deviationPercent(value, mean),
+          severity: result.severity !== SeverityLevel.NORMAL ? result.severity : SeverityLevel.ABNORMAL,
+          method: 'z-score',
+          score: +z.toFixed(2),
+          explanation: `Η τιμή της ${result.test.name} (${valueStr}) αποκλίνει σημαντικά (z-score: ${z.toFixed(2)}) από το αναμενόμενο εύρος για την κατηγορία.`,
+        };
+      }
+    }
 
-    return {
-      testCode: result.test.code,
-      testName: result.test.name,
-      value: result.value,
-      expectedRange: {
-        low: mean - this.zScoreThreshold * this.calculateStdDev(contextValues),
-        high: mean + this.zScoreThreshold * this.calculateStdDev(contextValues),
-      },
-      deviationPercent: +(deviationPercent.toFixed(1)),
-      severity: result.severity,
-      explanation: `Η τιμή της ${result.test.name} (${result.value} ${result.unit}) αποκλίνει σημαντικά (z-score: ${zScore.toFixed(2)}) από το αναμενόμενο εύρος για την κατηγορία.`,
-    };
+    if (contextValues.length >= 4 && result.severity !== SeverityLevel.NORMAL) {
+      const iqrStats = this.calculateIQR(contextValues);
+      if (iqrStats.iqr > 0) {
+        const distance =
+          value < iqrStats.q1
+            ? (iqrStats.q1 - value) / iqrStats.iqr
+            : value > iqrStats.q3
+              ? (value - iqrStats.q3) / iqrStats.iqr
+              : 0;
+        if (distance > 1.5) {
+          return {
+            testCode: result.test.code,
+            testName: result.test.name,
+            value,
+            expectedRange: {
+              low: iqrStats.q1 - 1.5 * iqrStats.iqr,
+              high: iqrStats.q3 + 1.5 * iqrStats.iqr,
+            },
+            deviationPercent: this.deviationPercent(value, this.mean(contextValues)),
+            severity: result.severity,
+            method: 'iqr',
+            score: +distance.toFixed(2),
+            explanation: `Η τιμή της ${result.test.name} (${valueStr}) είναι στατιστικά ακραία (IQR: ${distance.toFixed(2)}× πάνω από τα όρια).`,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private getHistoricalValues(
+    testCode: string,
+    historicalResults: Record<string, LabResult[]>
+  ): number[] {
+    const target = testCode.toUpperCase();
+    const key = Object.keys(historicalResults).find(k => k.toUpperCase() === target);
+    if (!key) return [];
+    return (historicalResults[key] || [])
+      .map(r => r.value)
+      .filter(v => Number.isFinite(v));
+  }
+
+  private mean(values: number[]): number {
+    return values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
+  }
+
+  private deviationPercent(value: number, mean: number): number {
+    if (!mean) return 0;
+    return +Math.abs(((value - mean) / mean) * 100).toFixed(1);
+  }
+
+  private calculateIQR(values: number[]): { q1: number; q3: number; iqr: number } {
+    const sorted = [...values].sort((a, b) => a - b);
+    const q1 = sorted[Math.floor(sorted.length * 0.25)];
+    const q3 = sorted[Math.floor(sorted.length * 0.75)];
+    return { q1, q3, iqr: q3 - q1 };
   }
 
   private calculateStdDev(values: number[]): number {
