@@ -23,8 +23,10 @@ jobs:
             echo "::warning::REMINDER_API_URL ή REMINDER_CRON_SECRET δεν έχει οριστεί στα repo secrets"
             exit 1
           fi
-          curl --fail --silent --show-error --max-time 120 \
+          # Το Render free «κρυώνει» (spin down): το πρώτο αίτημα μπορεί να πάρει
+          # 50″+ ή να γυρίσει 502 στην αρχή. Γι' αυτό αρκετά retries με μεγάλο delay.
+          curl --fail --silent --show-error --max-time 150 \
             -X POST "${API_URL%/}/api/reminders/run" \
             -H "x-cron-secret: ${CRON_SECRET}" \
             -H "content-type: application/json" \
-            --retry 2 --retry-delay 10
+            --retry 4 --retry-delay 20 --retry-all-errors

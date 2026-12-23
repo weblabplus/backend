@@ -43,6 +43,27 @@ const DATE_TIME = new Intl.DateTimeFormat('el-GR', {
   hour12: false,
 });
 
+const ATHENS_DATE_KEY = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Europe/Athens',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+/**
+ * Αν το ραντεβού είναι «αύριο» με την ώρα Ελλάδας. Η «αύριο» διατύπωση
+ * χρησιμοποιείται μόνο τότε, αφού το παράθυρο υπενθύμισης είναι ευρύτερο
+ * από 24 ώρες.
+ */
+function isTomorrow(now: Date, scheduledAt: string): boolean {
+  const target = new Date(scheduledAt);
+  if (Number.isNaN(target.getTime())) return false;
+  return (
+    ATHENS_DATE_KEY.format(new Date(now.getTime() + 24 * 3600 * 1000)) ===
+    ATHENS_DATE_KEY.format(target)
+  );
+}
+
 const SHORT_DATE_TIME = new Intl.DateTimeFormat('el-GR', {
   timeZone: 'Europe/Athens',
   day: '2-digit',
@@ -84,10 +105,15 @@ function detailsHtml(appointment: Appointment): string {
     .join('');
 }
 
-function buildEmail(appointment: Appointment, window: 'day' | 'hours'): { subject: string; html: string } {
+function buildEmail(
+  appointment: Appointment,
+  window: 'day' | 'hours',
+  now: Date
+): { subject: string; html: string } {
   const when = formatWhen(appointment.scheduledAt);
   const name = appointment.patientName || 'σας';
   const rows = detailsHtml(appointment);
+  const tomorrow = isTomorrow(now, appointment.scheduledAt);
 
   if (window === 'day') {
     return {
@@ -96,7 +122,9 @@ function buildEmail(appointment: Appointment, window: 'day' | 'hours'): { subjec
         DAY_BEFORE_LABEL,
         `<p style="margin:0 0 14px;color:#334155;line-height:1.6">Γεια σας ${escapeHtml(
           name
-        )}, σας υπενθυμίζουμε το ραντεβού σας για αύριο.</p>
+        )}, σας υπενθυμίζουμε το ραντεβού σας${
+          tomorrow ? ' για αύριο' : ''
+        }.</p>
          <table role="presentation" style="font-size:14px">${rows}</table>
          <p style="margin:16px 0 0;color:#64748b;font-size:13px">Αν δεν μπορείτε να έρθετε, επικοινωνήστε μαζί μας.</p>`
       ),
@@ -104,23 +132,24 @@ function buildEmail(appointment: Appointment, window: 'day' | 'hours'): { subjec
   }
 
   return {
-    subject: `Το ραντεβού σας σε 3 ώρες — ${when}`,
+    subject: `Υπενθύμιση ραντεβού — ${when}`,
     html: wrapEmail(
       THREE_HOURS_LABEL,
       `<p style="margin:0 0 14px;color:#334155;line-height:1.6">Γεια σας ${escapeHtml(
         name
-      )}, το ραντεβού σας είναι σε περίπου 3 ώρες.</p>
+      )}, το ραντεβού σας είναι σε λίγες ώρες.</p>
        <table role="presentation" style="font-size:14px">${rows}</table>
        <p style="margin:16px 0 0;color:#64748b;font-size:13px">Σας περιμένουμε.</p>`
     ),
   };
 }
 
-function buildSms(appointment: Appointment): string {
+function buildSms(appointment: Appointment, now: Date): string {
   const first = (appointment.patientName || '').split(/\s+/)[0] || '';
-  return `Medisend: ${first ? first + ', ' : ''}υπενθύμιση ραντεβού αύριο ${formatShort(
-    appointment.scheduledAt
-  )}.`.slice(0, 160);
+  const tomorrow = isTomorrow(now, appointment.scheduledAt);
+  return `Medisend: ${first ? first + ', ' : ''}υπενθύμιση ραντεβού ${
+    tomorrow ? 'αύριο ' : ''
+  }${formatShort(appointment.scheduledAt)}.`.slice(0, 160);
 }
 
 async function resolveContact(appointment: Appointment): Promise<{ email?: string; phone?: string }> {
@@ -143,11 +172,13 @@ export async function runAppointmentReminders(now = new Date()): Promise<Reminde
     );
   }
 
-  const windowMs = 30 * 60 * 1000;
-  const dayFrom = new Date(now.getTime() + 24 * 3600 * 1000 - windowMs);
-  const dayTo = new Date(now.getTime() + 24 * 3600 * 1000 + windowMs);
-  const hoursFrom = new Date(now.getTime() + 3 * 3600 * 1000 - windowMs);
-  const hoursTo = new Date(now.getTime() + 3 * 3600 * 1000 + windowMs);
+  // Το GitHub Actions throttle-άρει το cron (παρατηρήθηκε 42′ διάμεσο, έως 68′).
+  // Άρα τα παράθυρα είναι πολύ πλατύτερα από το βήμα: 8 ώρες για το «αύριο»
+  // και 3,5 ώρες για τις «λίγες ώρες».
+  const dayFrom = new Date(now.getTime() + 20 * 3600 * 1000);
+  const dayTo = new Date(now.getTime() + 28 * 3600 * 1000);
+  const hoursFrom = new Date(now.getTime() + 1 * 3600 * 1000);
+  const hoursTo = new Date(now.getTime() + 4.5 * 3600 * 1000);
 
   const [dayCandidates, hoursCandidates] = await Promise.all([
     dbService.listAppointments({
@@ -179,7 +210,7 @@ export async function runAppointmentReminders(now = new Date()): Promise<Reminde
 
     if (contact.email && isEmailConfigured()) {
       try {
-        const mail = buildEmail(appointment, 'day');
+        const mail = buildEmail(appointment, 'day', now);
         await sendEmail({ to: contact.email, toName: appointment.patientName, ...mail });
         entry.email = true;
         anySent = true;
@@ -191,7 +222,7 @@ export async function runAppointmentReminders(now = new Date()): Promise<Reminde
     const phone = normalizePhone(contact.phone);
     if (phone && isSmsConfigured()) {
       try {
-        await sendSms(phone, buildSms(appointment));
+        await sendSms(phone, buildSms(appointment, now));
         entry.sms = true;
         anySent = true;
       } catch (error: any) {
@@ -225,7 +256,7 @@ export async function runAppointmentReminders(now = new Date()): Promise<Reminde
 
     if (contact.email && isEmailConfigured()) {
       try {
-        const mail = buildEmail(appointment, 'hours');
+        const mail = buildEmail(appointment, 'hours', now);
         await sendEmail({ to: contact.email, toName: appointment.patientName, ...mail });
         entry.email = true;
         sent = true;
