@@ -29,10 +29,19 @@ import * as net from 'net';
 import { resolveDocumentsConfig } from './documents-sync.service';
 import { getHapioConfig, getProject, listLocations, listResources, listServices } from './hapio.service';
 import {
-  BOOT_STRIPE_SECRET_KEY,
-  BOOT_STRIPE_WEBHOOK_SECRET,
+  BOOT_VIVA_API_KEY,
+  BOOT_VIVA_CLIENT_ID,
+  BOOT_VIVA_CLIENT_SECRET,
+  BOOT_VIVA_MERCHANT_ID,
+  BOOT_VIVA_SOURCE_CODE,
 } from '../env';
-import { getStripeClient, STRIPE_MIN_AMOUNT } from './stripe.service';
+import {
+  getVivaAccessToken,
+  getVivaEnvironment,
+  isVivaConfigured,
+  isVivaWebhookConfigured,
+  VIVA_MIN_AMOUNT,
+} from './viva.service';
 
 export type IntegrationStatus = 'ok' | 'degraded' | 'error' | 'not_configured';
 
@@ -793,72 +802,47 @@ async function checkBrevo(): Promise<IntegrationCheck> {
   return result;
 }
 
-// ── Stripe ──
+// ── Viva Payments ──
 
-async function checkStripe(): Promise<IntegrationCheck> {
+async function checkViva(): Promise<IntegrationCheck> {
+  const environment = getVivaEnvironment();
   const result = baseResult(
-    'stripe',
-    'Stripe',
+    'viva',
+    'Viva Payments',
     'Υπηρεσίες',
-    'Πληρωμές ταμείου με κάρτα (Stripe Checkout) και webhooks.',
-    'https://dashboard.stripe.com'
+    'Πληρωμές ταμείου με κάρτα (Viva Smart Checkout) και webhooks.',
+    'https://www.vivapayments.com'
   );
 
-  const mode = BOOT_STRIPE_SECRET_KEY.startsWith('sk_live')
-    ? 'live'
-    : BOOT_STRIPE_SECRET_KEY.startsWith('sk_test')
-      ? 'test'
-      : '—';
-
   result.config = [
-    { label: 'Secret key', value: BOOT_STRIPE_SECRET_KEY ? `${mask(BOOT_STRIPE_SECRET_KEY)} (${mode})` : '(κενό)' },
-    { label: 'Webhook secret', value: BOOT_STRIPE_WEBHOOK_SECRET ? '•••• (ορίστηκε)' : '(κενό)' },
-    { label: 'Ελάχιστο ποσό', value: `${STRIPE_MIN_AMOUNT.toFixed(2)} €` },
+    { label: 'Περιβάλλον', value: environment === 'live' ? 'live' : 'demo' },
+    { label: 'Client ID', value: BOOT_VIVA_CLIENT_ID ? mask(BOOT_VIVA_CLIENT_ID) : '(κενό)' },
+    { label: 'Client secret', value: BOOT_VIVA_CLIENT_SECRET ? '•••• (ορίστηκε)' : '(κενό)' },
+    { label: 'Merchant ID', value: BOOT_VIVA_MERCHANT_ID ? mask(BOOT_VIVA_MERCHANT_ID) : '(κενό)' },
+    { label: 'API key', value: BOOT_VIVA_API_KEY ? mask(BOOT_VIVA_API_KEY) : '(κενό)' },
+    { label: 'Source code', value: BOOT_VIVA_SOURCE_CODE || '(default)' },
+    { label: 'Webhook', value: isVivaWebhookConfigured() ? 'έτοιμο' : '(κενό)' },
+    { label: 'Ελάχιστο ποσό', value: `${VIVA_MIN_AMOUNT.toFixed(2)} €` },
   ];
 
-  if (!BOOT_STRIPE_SECRET_KEY) {
+  if (!isVivaConfigured()) {
     result.status = 'not_configured';
-    result.message = 'Δεν έχει οριστεί STRIPE_SECRET_KEY.';
+    result.message = 'Λείπουν τα VIVA_CLIENT_ID / VIVA_CLIENT_SECRET.';
     result.usage = NO_USAGE;
     return result;
   }
 
   const started = Date.now();
   try {
-    const stripe = getStripeClient();
-    const balance = await stripe.balance.retrieve();
-
+    await getVivaAccessToken();
     result.latencyMs = Date.now() - started;
-
-    const usage: IntegrationUsageItem[] = [];
-
-    for (const entry of balance.available || []) {
-      usage.push({
-        label: `Διαθέσιμο (${entry.currency.toUpperCase()})`,
-        value: (entry.amount / 100).toLocaleString('el-GR', {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2,
-        }),
-      });
-    }
-
-    for (const entry of balance.pending || []) {
-      usage.push({
-        label: `Σε εκκρεμότητα (${entry.currency.toUpperCase()})`,
-        value: (entry.amount / 100).toLocaleString('el-GR', {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2,
-        }),
-      });
-    }
-
     result.status = 'ok';
-    result.message = 'Επιτυχής σύνδεση με Stripe.';
-    result.usage = usage.length > 0 ? usage : NO_USAGE;
+    result.message = `Επιτυχής σύνδεση με Viva (${environment === 'live' ? 'live' : 'demo'}).`;
+    result.usage = NO_USAGE;
   } catch (err: any) {
     result.latencyMs = Date.now() - started;
     result.status = 'error';
-    result.message = err?.userMessage || err?.message || 'Αποτυχία επικοινωνίας με το Stripe.';
+    result.message = err?.message || 'Αποτυχία επικοινωνίας με το Viva.';
     result.usage = NO_USAGE;
   }
 
@@ -1537,7 +1521,7 @@ const CHECKS: Array<(userId: string) => Promise<IntegrationCheck>> = [
   () => checkNgrok(),
   () => checkHapio(),
   () => checkBrevo(),
-  () => checkStripe(),
+  () => checkViva(),
 ];
 
 export async function checkIntegrations(options: {

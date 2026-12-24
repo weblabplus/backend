@@ -2088,7 +2088,7 @@ export class DbService {
                  -- Πιστωτικά (αρνητικό υπόλοιπο) μειώνουν το σύνολο
                  WHEN (data->'source'->>'deductedAmount')::numeric < 0
                    THEN (data->'source'->>'deductedAmount')::numeric
-                 -- Υπόλοιπο κέντρου, αφού αφαιρεθούν οι τοπικές εξοφλήσεις (π.χ. Stripe)
+                 -- Υπόλοιπο κέντρου, αφού αφαιρεθούν οι τοπικές εξοφλήσεις (π.χ. Viva)
                  ELSE LEAST(
                    GREATEST((data->'source'->>'deductedAmount')::numeric, 0),
                    GREATEST(amount - paid_amount, 0)
@@ -2296,14 +2296,10 @@ export interface FinancePayment {
   paidAt: string;
   method?: string;
   notes?: string;
-  /** Stripe Checkout Session που δημιούργησε την πληρωμή (για idempotency) */
-  stripeSessionId?: string;
-  /** Stripe PaymentIntent της πληρωμής */
-  stripePaymentIntentId?: string;
-  /** Απόδειξη πληρωμής Stripe (receipt_url) */
-  stripeReceiptUrl?: string;
-  /** true = live mode, false = test mode (για σωστό link στο Dashboard) */
-  stripeLivemode?: boolean;
+  /** Viva order code που δημιούργησε την πληρωμή */
+  vivaOrderCode?: string;
+  /** Viva transaction id της πληρωμής (για idempotency) */
+  vivaTransactionId?: string;
   createdAt: string;
 }
 

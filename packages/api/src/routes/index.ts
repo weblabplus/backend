@@ -1,5 +1,4 @@
-﻿import express, { Request, Response, NextFunction } from 'express';
-import type Stripe from 'stripe';
+import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import { toNodeHandler } from 'better-auth/node';
@@ -71,15 +70,19 @@ import {
   ReferralAnalysisError,
 } from '../services/referral-analysis.service';
 import {
-  createFinanceCheckoutSession,
-  retrieveFinanceCheckoutSession,
-  getPaymentReceiptUrl,
-  constructStripeWebhookEvent,
-  describeStripeError,
-  isStripeConfigured,
-  isStripeWebhookConfigured,
-  STRIPE_MIN_AMOUNT,
-} from '../services/stripe.service';
+  createFinancePaymentOrder,
+  retrieveVivaTransaction,
+  getVivaWebhookKey,
+  parseVivaWebhookEvent,
+  isVivaTransactionPaid,
+  describeVivaError,
+  isVivaConfigured,
+  isVivaWebhookConfigured,
+  getVivaEnvironment,
+  getVivaFrontendUrl,
+  VIVA_MIN_AMOUNT,
+  type VivaTransaction,
+} from '../services/viva.service';
 import {
   HapioError,
   createBookingForAppointment,
@@ -200,78 +203,6 @@ app.use(cors(corsOptions));
 app.all('/api/better-auth/*', (req: Request, res: Response) => {
   toNodeHandler(getAuth())(req, res);
 });
-
-// Stripe webhook — πρέπει να μπει πριν το express.json() ώστε το raw body
-// να είναι διαθέσιμο για την επαλήθευση της υπογραφής (Stripe-Signature).
-app.post(
-  '/api/finance/stripe/webhook',
-  express.raw({ type: 'application/json' }),
-  async (req: Request, res: Response) => {
-    if (!isStripeConfigured()) {
-      res.status(503).json({
-        error: 'Οι πληρωμές Stripe δεν είναι ρυθμισμένες',
-        code: 'STRIPE_NOT_CONFIGURED',
-      });
-      return;
-    }
-    if (!isStripeWebhookConfigured()) {
-      res.status(503).json({
-        error: 'Το STRIPE_WEBHOOK_SECRET δεν έχει οριστεί',
-        code: 'STRIPE_WEBHOOK_NOT_CONFIGURED',
-      });
-      return;
-    }
-
-    const signature = req.headers['stripe-signature'];
-    if (!signature || Array.isArray(signature)) {
-      res.status(400).json({
-        error: 'Λείπει η υπογραφή Stripe',
-        code: 'STRIPE_SIGNATURE_MISSING',
-      });
-      return;
-    }
-
-    let event: Stripe.Event;
-    try {
-      event = constructStripeWebhookEvent(req.body as Buffer, signature);
-    } catch (error: any) {
-      res.status(400).json({
-        error: `Μη έγκυρο webhook Stripe: ${error?.message || 'signature'}`,
-        code: 'STRIPE_WEBHOOK_INVALID',
-      });
-      return;
-    }
-
-    try {
-      console.log(`💳 Stripe webhook: ${event.type} (${event.id})`);
-      if (
-        event.type === 'checkout.session.completed' ||
-        event.type === 'checkout.session.async_payment_succeeded'
-      ) {
-        const session = event.data.object as Stripe.Checkout.Session;
-        const entryId = String(
-          session.metadata?.financeEntryId || session.client_reference_id || ''
-        ).trim();
-        if (
-          session.metadata?.kind === 'finance_payment' &&
-          session.payment_status === 'paid' &&
-          entryId
-        ) {
-          const result = await withStripeEntryLock(entryId, () => recordStripePayment(session));
-          console.log(
-            `💳 Stripe webhook: πληρωμή ${
-              result.applied ? 'καταχωρήθηκε' : 'ήταν ήδη καταχωρημένη'
-            } για ${entryId}`
-          );
-        }
-      }
-      res.json({ received: true });
-    } catch (error: any) {
-      console.error('Stripe webhook error:', error?.message || error);
-      res.status(500).json({ error: 'Σφάλμα επεξεργασίας webhook Stripe' });
-    }
-  }
-);
 
 app.use(express.json({ limit: '10mb' }));
 app.use(requestLogger);
@@ -1383,7 +1314,7 @@ app.post('/api/reminders/run', authMiddleware(true), async (req: Request, res: R
 /**
  * GET /api/admin/integrations — health checks & usage balances
  * για τις εξωτερικές ενοποιήσεις (ΗΔΥΚΑ, Microanalysi, GNews,
- * Hapio, Brevo, Stripe).
+ * Hapio, Brevo, Viva).
  *
  * ?refresh=1 παρακάμπτει το cache των 20s.
  */
@@ -4772,7 +4703,7 @@ const AUTO_SYNC_RETRY_MS = 60 * 60 * 1000;
 
 const roundMoney = (value: number) => Math.round(value * 100) / 100;
 
-/** Origin του frontend για τα success/cancel URLs του Stripe */
+/** Origin του frontend για τα success/fail URLs του Viva */
 function resolveFrontendOrigin(req: Request): string {
   const origin = String(req.headers.origin || '').trim().replace(/\/+$/, '');
   if (origin && isOriginAllowed(origin)) return origin;
@@ -4783,19 +4714,19 @@ function resolveFrontendOrigin(req: Request): string {
   return 'http://localhost:3000';
 }
 
-/** Σειριοποίηση εγγραφών Stripe ανά κίνηση (webhook και verify μπορεί να τρέξουν ταυτόχρονα) */
-const stripeEntryLocks = new Map<string, Promise<unknown>>();
+/** Σειριοποίηση εγγραφών Viva ανά κίνηση (webhook και verify μπορεί να τρέξουν ταυτόχρονα) */
+const vivaEntryLocks = new Map<string, Promise<unknown>>();
 
-function withStripeEntryLock<T>(entryId: string, task: () => Promise<T>): Promise<T> {
-  const previous = stripeEntryLocks.get(entryId) || Promise.resolve();
+function withVivaEntryLock<T>(entryId: string, task: () => Promise<T>): Promise<T> {
+  const previous = vivaEntryLocks.get(entryId) || Promise.resolve();
   const run = previous.then(task, task);
   const tail = run.then(
     () => undefined,
     () => undefined
   );
-  stripeEntryLocks.set(entryId, tail);
+  vivaEntryLocks.set(entryId, tail);
   tail.finally(() => {
-    if (stripeEntryLocks.get(entryId) === tail) stripeEntryLocks.delete(entryId);
+    if (vivaEntryLocks.get(entryId) === tail) vivaEntryLocks.delete(entryId);
   });
   return run;
 }
@@ -4806,17 +4737,15 @@ function canAccessFinanceEntry(req: Request, entry: FinanceEntry): boolean {
 }
 
 /**
- * Καταχώρηση πληρωμής από Stripe Checkout Session.
- * Idempotent: αν η session έχει ήδη καταχωρηθεί στην κίνηση, δεν διπλογράφεται.
+ * Καταχώρηση πληρωμής από Viva Smart Checkout.
+ * Idempotent: αν η συναλλαγή έχει ήδη καταχωρηθεί στην κίνηση, δεν διπλογράφεται.
  */
-async function recordStripePayment(
-  session: Stripe.Checkout.Session
+async function recordVivaPayment(
+  transaction: VivaTransaction
 ): Promise<{ entry: FinanceEntry; applied: boolean }> {
-  const entryId = String(
-    session.metadata?.financeEntryId || session.client_reference_id || ''
-  ).trim();
+  const entryId = String(transaction.merchantTrns || '').trim();
   if (!entryId) {
-    throw new Error('Η πληρωμή Stripe δεν περιέχει financeEntryId');
+    throw new Error('Η πληρωμή Viva δεν περιέχει financeEntryId');
   }
 
   const entry = await dbService.getFinanceEntry(entryId);
@@ -4825,38 +4754,33 @@ async function recordStripePayment(
   }
 
   const payments = entry.payments || [];
-  if (payments.some(payment => payment.stripeSessionId === session.id)) {
+  if (payments.some(payment => payment.vivaTransactionId === transaction.transactionId)) {
     return { entry, applied: false };
   }
 
-  const amount = roundMoney(Number(session.amount_total || 0) / 100);
+  if (!isVivaTransactionPaid(transaction)) {
+    throw new Error(
+      `Η συναλλαγή Viva δεν είναι ολοκληρωμένη (status ${transaction.statusId || '—'})`
+    );
+  }
+  if (transaction.currencyCode && transaction.currencyCode !== '978') {
+    throw new Error(`Μη υποστηριζόμενο νόμισμα Viva (${transaction.currencyCode})`);
+  }
+
+  const amount = roundMoney(transaction.amountCents / 100);
   if (!Number.isFinite(amount) || amount <= 0) {
-    throw new Error('Μη έγκυρο ποσό πληρωμής από το Stripe');
+    throw new Error('Μη έγκυρο ποσό πληρωμής από το Viva');
   }
 
   const now = new Date().toISOString();
-  const paidAt = new Date(
-    (session.created || Math.floor(Date.now() / 1000)) * 1000
-  )
-    .toISOString()
-    .slice(0, 10);
-  const paymentIntent = session.payment_intent;
-  const paymentIntentId =
-    typeof paymentIntent === 'string' ? paymentIntent : paymentIntent?.id;
-  const stripeReceiptUrl = paymentIntentId
-    ? await getPaymentReceiptUrl(paymentIntentId)
-    : undefined;
-
   const payment: FinancePayment = {
-    id: `payment_stripe_${session.id}`,
+    id: `payment_viva_${transaction.transactionId}`,
     amount,
-    paidAt,
-    method: 'Stripe',
-    notes: `Stripe Checkout · ${session.id}`,
-    stripeSessionId: session.id,
-    stripePaymentIntentId: paymentIntentId,
-    stripeReceiptUrl,
-    stripeLivemode: Boolean(session.livemode),
+    paidAt: now.slice(0, 10),
+    method: 'Viva',
+    notes: `Viva Smart Checkout · order ${transaction.orderCode || '—'}`,
+    vivaOrderCode: transaction.orderCode || undefined,
+    vivaTransactionId: transaction.transactionId,
     createdAt: now,
   };
 
@@ -5201,25 +5125,192 @@ app.delete(
   }
 );
 
-/** GET /api/finance/stripe/status — αν είναι ρυθμισμένες οι πληρωμές Stripe */
-app.get('/api/finance/stripe/status', authMiddleware(), (_req: Request, res: Response) => {
+/** GET /api/finance/viva/return — Success URL του payment source (Viva redirect με t/s) */
+app.get('/api/finance/viva/return', async (req: Request, res: Response) => {
+  const frontend = getVivaFrontendUrl();
+  const transactionId = String(req.query.t || req.query.transactionId || '').trim();
+  const orderCode = String(req.query.s || req.query.orderCode || '').trim();
+
+  const redirectToFinance = (params: Record<string, string>): void => {
+    const qs = new URLSearchParams(params).toString();
+    res.redirect(302, `${frontend}/finance${qs ? `?${qs}` : ''}`);
+  };
+
+  if (!isVivaConfigured() || !transactionId) {
+    redirectToFinance({ viva: 'cancel' });
+    return;
+  }
+
+  try {
+    const transaction = await retrieveVivaTransaction(transactionId);
+    if (!isVivaTransactionPaid(transaction)) {
+      redirectToFinance({ viva: 'cancel', ...(orderCode ? { s: orderCode } : {}) });
+      return;
+    }
+
+    const entryId = String(transaction.merchantTrns || '').trim();
+    if (!entryId) {
+      redirectToFinance({ viva: 'cancel', t: transactionId });
+      return;
+    }
+
+    await withVivaEntryLock(entryId, () => recordVivaPayment(transaction));
+
+    const params: Record<string, string> = {
+      viva: 'success',
+      entry: entryId,
+      t: transaction.transactionId,
+    };
+    const finalOrderCode = transaction.orderCode || orderCode;
+    if (finalOrderCode) params.s = finalOrderCode;
+    redirectToFinance(params);
+  } catch (error: any) {
+    console.error('Viva return error:', error?.message || error);
+    redirectToFinance({ viva: 'cancel', ...(transactionId ? { t: transactionId } : {}) });
+  }
+});
+
+/** GET /api/finance/viva/cancel — Failure URL του payment source */
+app.get('/api/finance/viva/cancel', (_req: Request, res: Response) => {
+  res.redirect(302, `${getVivaFrontendUrl()}/finance?viva=cancel`);
+});
+
+/** GET /api/finance/viva/status — αν είναι ρυθμισμένες οι πληρωμές Viva */
+app.get('/api/finance/viva/status', authMiddleware(), (_req: Request, res: Response) => {
   res.json({
-    configured: isStripeConfigured(),
-    webhookConfigured: isStripeWebhookConfigured(),
-    minAmount: STRIPE_MIN_AMOUNT,
+    configured: isVivaConfigured(),
+    webhookConfigured: isVivaWebhookConfigured(),
+    environment: getVivaEnvironment(),
+    minAmount: VIVA_MIN_AMOUNT,
   });
 });
 
-/** POST /api/finance/entries/:id/stripe/checkout — Stripe Checkout για ανεξόφλητη κίνηση */
-app.post(
-  '/api/finance/entries/:id/stripe/checkout',
+/** GET /api/finance/viva/transactions/:transactionId — στοιχεία συναλλαγής για την απόδειξη */
+app.get(
+  '/api/finance/viva/transactions/:transactionId',
   authMiddleware(),
   async (req: Request, res: Response) => {
     try {
-      if (!isStripeConfigured()) {
+      if (!isVivaConfigured()) {
         res.status(503).json({
-          error: 'Οι πληρωμές Stripe δεν είναι ρυθμισμένες',
-          code: 'STRIPE_NOT_CONFIGURED',
+          error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
+          code: 'VIVA_NOT_CONFIGURED',
+        });
+        return;
+      }
+
+      const transactionId = String(req.params.transactionId || '').trim();
+      if (!transactionId) {
+        res.status(400).json({ error: 'Λείπει το transactionId', code: 'VALIDATION_ERROR' });
+        return;
+      }
+
+      const transaction = await retrieveVivaTransaction(transactionId);
+      const entryId = String(transaction.merchantTrns || '').trim();
+      const entry = entryId ? await dbService.getFinanceEntry(entryId) : null;
+      if (!entry) {
+        res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
+        return;
+      }
+      if (!canAccessFinanceEntry(req, entry)) {
+        res.status(403).json({ error: 'Δεν έχετε πρόσβαση σε αυτή την κίνηση', code: 'FORBIDDEN' });
+        return;
+      }
+
+      res.json({
+        transaction,
+        entry: {
+          id: entry.id,
+          partyName: entry.partyName,
+          description: entry.description,
+          amount: entry.amount,
+          paidAmount: entry.paidAmount,
+        },
+      });
+    } catch (error: any) {
+      const info = describeVivaError(error);
+      const status =
+        info.code === 'VIVA_NOT_CONFIGURED'
+          ? 503
+          : info.code === 'VIVA_NOT_FOUND'
+            ? 404
+            : 502;
+      res.status(status).json({ error: info.message, code: info.code });
+    }
+  }
+);
+
+/** GET /api/finance/viva/webhook — verification key που ζητά το Viva */
+app.get('/api/finance/viva/webhook', async (_req: Request, res: Response) => {
+  try {
+    const key = await getVivaWebhookKey();
+    res.json({ Key: key });
+  } catch (error: any) {
+    const info = describeVivaError(error);
+    res.status(503).json({ error: info.message, code: info.code });
+  }
+});
+
+/** POST /api/finance/viva/webhook — ειδοποιήσεις πληρωμών Viva */
+app.post('/api/finance/viva/webhook', async (req: Request, res: Response) => {
+  try {
+    if (!isVivaConfigured()) {
+      res.status(503).json({
+        error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
+        code: 'VIVA_NOT_CONFIGURED',
+      });
+      return;
+    }
+
+    const event = parseVivaWebhookEvent(req.body);
+    console.log(
+      `💳 Viva webhook: event ${event.eventTypeId ?? '—'} · transaction ${
+        event.transactionId || '—'
+      }`
+    );
+    if (!event.transactionId) {
+      res.json({ received: true });
+      return;
+    }
+
+    const transaction = await retrieveVivaTransaction(event.transactionId);
+    if (!isVivaTransactionPaid(transaction)) {
+      res.json({ received: true, paid: false });
+      return;
+    }
+
+    const entryId = String(transaction.merchantTrns || '').trim();
+    if (!entryId) {
+      console.warn(
+        `💳 Viva webhook: η συναλλαγή ${event.transactionId} δεν έχει merchantTrns`
+      );
+      res.json({ received: true });
+      return;
+    }
+
+    const result = await withVivaEntryLock(entryId, () => recordVivaPayment(transaction));
+    console.log(
+      `💳 Viva webhook: πληρωμή ${
+        result.applied ? 'καταχωρήθηκε' : 'ήταν ήδη καταχωρημένη'
+      } για ${entryId}`
+    );
+    res.json({ received: true });
+  } catch (error: any) {
+    console.error('Viva webhook error:', error?.message || error);
+    res.status(500).json({ error: 'Σφάλμα επεξεργασίας webhook Viva' });
+  }
+});
+
+/** POST /api/finance/entries/:id/viva/checkout — Viva Smart Checkout για ανεξόφλητη κίνηση */
+app.post(
+  '/api/finance/entries/:id/viva/checkout',
+  authMiddleware(),
+  async (req: Request, res: Response) => {
+    try {
+      if (!isVivaConfigured()) {
+        res.status(503).json({
+          error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
+          code: 'VIVA_NOT_CONFIGURED',
         });
         return;
       }
@@ -5264,42 +5355,43 @@ app.post(
         });
         return;
       }
-      if (requested < STRIPE_MIN_AMOUNT) {
+      if (requested < VIVA_MIN_AMOUNT) {
         res.status(400).json({
-          error: `Το ελάχιστο ποσό πληρωμής με κάρτα είναι ${STRIPE_MIN_AMOUNT.toFixed(2)} €`,
+          error: `Το ελάχιστο ποσό πληρωμής με κάρτα είναι ${VIVA_MIN_AMOUNT.toFixed(2)} €`,
           code: 'AMOUNT_TOO_SMALL',
         });
         return;
       }
 
-      const session = await createFinanceCheckoutSession({
+      const order = await createFinancePaymentOrder({
         entryId: entry.id,
-        doctorId: entry.doctorId || req.user?.uid,
         partyName: entry.partyName,
         description: entry.description,
         amount: requested,
         origin: resolveFrontendOrigin(req),
+        customerEmail: req.user?.email,
+        customerName: req.user?.displayName || req.user?.email,
       });
 
-      res.status(201).json({ sessionId: session.id, url: session.url, amount: requested });
+      res.status(201).json({ orderCode: order.orderCode, url: order.url, amount: requested });
     } catch (error: any) {
-      const info = describeStripeError(error);
-      const status = info.code === 'STRIPE_NOT_CONFIGURED' ? 503 : 502;
+      const info = describeVivaError(error);
+      const status = info.code === 'VIVA_NOT_CONFIGURED' ? 503 : 502;
       res.status(status).json({ error: info.message, code: info.code });
     }
   }
 );
 
-/** POST /api/finance/entries/:id/stripe/verify — επαλήθευση πληρωμής μετά το redirect */
+/** POST /api/finance/entries/:id/viva/verify — επαλήθευση πληρωμής μετά το redirect */
 app.post(
-  '/api/finance/entries/:id/stripe/verify',
+  '/api/finance/entries/:id/viva/verify',
   authMiddleware(),
   async (req: Request, res: Response) => {
     try {
-      if (!isStripeConfigured()) {
+      if (!isVivaConfigured()) {
         res.status(503).json({
-          error: 'Οι πληρωμές Stripe δεν είναι ρυθμισμένες',
-          code: 'STRIPE_NOT_CONFIGURED',
+          error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
+          code: 'VIVA_NOT_CONFIGURED',
         });
         return;
       }
@@ -5314,41 +5406,109 @@ app.post(
         return;
       }
 
-      const sessionId = String(req.body?.sessionId || '').trim();
-      if (!sessionId) {
-        res.status(400).json({ error: 'Λείπει το sessionId', code: 'VALIDATION_ERROR' });
+      const transactionId = String(req.body?.transactionId || req.body?.t || '').trim();
+      const orderCode = String(req.body?.orderCode || req.body?.s || '').trim();
+      if (!transactionId) {
+        res.status(400).json({ error: 'Λείπει το transactionId', code: 'VALIDATION_ERROR' });
         return;
       }
 
-      const session = await retrieveFinanceCheckoutSession(sessionId);
-      const sessionEntryId = String(
-        session.metadata?.financeEntryId || session.client_reference_id || ''
-      ).trim();
-      if (sessionEntryId !== entry.id) {
+      const transaction = await retrieveVivaTransaction(transactionId);
+      const transactionEntryId = String(transaction.merchantTrns || '').trim();
+      if (transactionEntryId !== entry.id) {
         res.status(409).json({
           error: 'Η πληρωμή δεν αντιστοιχεί σε αυτή την κίνηση',
-          code: 'SESSION_MISMATCH',
+          code: 'PAYMENT_MISMATCH',
         });
         return;
       }
-      if (session.payment_status !== 'paid') {
+      if (orderCode && transaction.orderCode && transaction.orderCode !== orderCode) {
+        res.status(409).json({
+          error: 'Ο κωδικός πληρωμής δεν αντιστοιχεί σε αυτή την κίνηση',
+          code: 'ORDER_MISMATCH',
+        });
+        return;
+      }
+      if (!isVivaTransactionPaid(transaction)) {
         res.status(409).json({
           error: 'Η πληρωμή δεν έχει ολοκληρωθεί',
           code: 'PAYMENT_NOT_COMPLETED',
-          paymentStatus: session.payment_status,
+          paymentStatus: transaction.statusId || undefined,
         });
         return;
       }
 
-      const result = await withStripeEntryLock(entry.id, () => recordStripePayment(session));
+      const result = await withVivaEntryLock(entry.id, () => recordVivaPayment(transaction));
       res.json({ entry: result.entry, applied: result.applied, alreadyApplied: !result.applied });
     } catch (error: any) {
-      const info = describeStripeError(error);
-      const status = info.code === 'STRIPE_NOT_CONFIGURED' ? 503 : 502;
+      const info = describeVivaError(error);
+      const status = info.code === 'VIVA_NOT_CONFIGURED' ? 503 : 502;
       res.status(status).json({ error: info.message, code: info.code });
     }
   }
 );
+
+/** POST /api/finance/viva/verify — επαλήθευση συναλλαγής (entry id από το merchantTrns) */
+app.post('/api/finance/viva/verify', authMiddleware(), async (req: Request, res: Response) => {
+  try {
+    if (!isVivaConfigured()) {
+      res.status(503).json({
+        error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
+        code: 'VIVA_NOT_CONFIGURED',
+      });
+      return;
+    }
+
+    const transactionId = String(req.body?.transactionId || req.body?.t || '').trim();
+    const orderCode = String(req.body?.orderCode || req.body?.s || '').trim();
+    if (!transactionId) {
+      res.status(400).json({ error: 'Λείπει το transactionId', code: 'VALIDATION_ERROR' });
+      return;
+    }
+
+    const transaction = await retrieveVivaTransaction(transactionId);
+    const entryId = String(transaction.merchantTrns || '').trim();
+    if (!entryId) {
+      res.status(409).json({
+        error: 'Η πληρωμή δεν αντιστοιχεί σε κίνηση ταμείου',
+        code: 'PAYMENT_MISMATCH',
+      });
+      return;
+    }
+
+    const entry = await dbService.getFinanceEntry(entryId);
+    if (!entry) {
+      res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
+      return;
+    }
+    if (!canAccessFinanceEntry(req, entry)) {
+      res.status(403).json({ error: 'Δεν έχετε πρόσβαση σε αυτή την κίνηση', code: 'FORBIDDEN' });
+      return;
+    }
+    if (orderCode && transaction.orderCode && transaction.orderCode !== orderCode) {
+      res.status(409).json({
+        error: 'Ο κωδικός πληρωμής δεν αντιστοιχεί σε αυτή την κίνηση',
+        code: 'ORDER_MISMATCH',
+      });
+      return;
+    }
+    if (!isVivaTransactionPaid(transaction)) {
+      res.status(409).json({
+        error: 'Η πληρωμή δεν έχει ολοκληρωθεί',
+        code: 'PAYMENT_NOT_COMPLETED',
+        paymentStatus: transaction.statusId || undefined,
+      });
+      return;
+    }
+
+    const result = await withVivaEntryLock(entry.id, () => recordVivaPayment(transaction));
+    res.json({ entry: result.entry, applied: result.applied, alreadyApplied: !result.applied });
+  } catch (error: any) {
+    const info = describeVivaError(error);
+    const status = info.code === 'VIVA_NOT_CONFIGURED' ? 503 : 502;
+    res.status(status).json({ error: info.message, code: info.code });
+  }
+});
 
 /** DELETE /api/finance/entries/:id — διαγραφή κίνησης */
 app.delete('/api/finance/entries/:id', authMiddleware(), async (req: Request, res: Response) => {
