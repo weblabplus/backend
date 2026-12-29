@@ -36,10 +36,11 @@ import {
   BOOT_VIVA_SOURCE_CODE,
 } from '../env';
 import {
+  getAllVivaConfigs,
+  getGlobalVivaConfig,
   getVivaAccessToken,
   getVivaEnvironment,
-  isVivaConfigured,
-  isVivaWebhookConfigured,
+  isVivaConfigComplete,
   VIVA_MIN_AMOUNT,
 } from './viva.service';
 
@@ -814,35 +815,53 @@ async function checkViva(): Promise<IntegrationCheck> {
     'https://www.vivapayments.com'
   );
 
+  const configs = await getAllVivaConfigs();
+  const globalConfig = getGlobalVivaConfig();
+  const globalConfigured = isVivaConfigComplete(globalConfig);
+  const centerConfigs = Math.max(0, configs.length - (globalConfigured ? 1 : 0));
+
   result.config = [
-    { label: 'Περιβάλλον', value: environment === 'live' ? 'live' : 'demo' },
+    { label: 'Περιβάλλον (env)', value: environment === 'live' ? 'live' : 'demo' },
     { label: 'Client ID', value: BOOT_VIVA_CLIENT_ID ? mask(BOOT_VIVA_CLIENT_ID) : '(κενό)' },
     { label: 'Client secret', value: BOOT_VIVA_CLIENT_SECRET ? '•••• (ορίστηκε)' : '(κενό)' },
     { label: 'Merchant ID', value: BOOT_VIVA_MERCHANT_ID ? mask(BOOT_VIVA_MERCHANT_ID) : '(κενό)' },
     { label: 'API key', value: BOOT_VIVA_API_KEY ? mask(BOOT_VIVA_API_KEY) : '(κενό)' },
     { label: 'Source code', value: BOOT_VIVA_SOURCE_CODE || '(default)' },
-    { label: 'Webhook', value: isVivaWebhookConfigured() ? 'έτοιμο' : '(κενό)' },
+    { label: 'Κέντρα με δικά τους κλειδιά', value: String(centerConfigs) },
+    { label: 'Webhook', value: configs.length > 0 ? 'έτοιμο' : '(κενό)' },
     { label: 'Ελάχιστο ποσό', value: `${VIVA_MIN_AMOUNT.toFixed(2)} €` },
   ];
 
-  if (!isVivaConfigured()) {
+  if (configs.length === 0) {
     result.status = 'not_configured';
-    result.message = 'Λείπουν τα VIVA_CLIENT_ID / VIVA_CLIENT_SECRET.';
+    result.message = 'Δεν υπάρχουν κλειδιά Viva ούτε στο env ούτε σε κέντρο αναφοράς.';
     result.usage = NO_USAGE;
     return result;
   }
 
   const started = Date.now();
-  try {
-    await getVivaAccessToken();
-    result.latencyMs = Date.now() - started;
+  let failed = 0;
+  let firstError = '';
+  for (const config of configs) {
+    try {
+      await getVivaAccessToken(config);
+    } catch (err: any) {
+      failed++;
+      if (!firstError) firstError = err?.message || 'Αποτυχία επικοινωνίας με το Viva.';
+    }
+  }
+  result.latencyMs = Date.now() - started;
+  if (failed === 0) {
     result.status = 'ok';
-    result.message = `Επιτυχής σύνδεση με Viva (${environment === 'live' ? 'live' : 'demo'}).`;
+    result.message = `Επιτυχής σύνδεση με Viva (${environment === 'live' ? 'live' : 'demo'}) · ${
+      configs.length
+    } ${configs.length === 1 ? 'λογαριασμός' : 'λογαριασμοί'}.`;
     result.usage = NO_USAGE;
-  } catch (err: any) {
-    result.latencyMs = Date.now() - started;
-    result.status = 'error';
-    result.message = err?.message || 'Αποτυχία επικοινωνίας με το Viva.';
+  } else {
+    result.status = failed === configs.length ? 'error' : 'degraded';
+    result.message = `${failed}/${configs.length} Viva ${
+      configs.length === 1 ? 'σύνδεση απέτυχε' : 'συνδέσεις απέτυχαν'
+    }: ${firstError}`;
     result.usage = NO_USAGE;
   }
 

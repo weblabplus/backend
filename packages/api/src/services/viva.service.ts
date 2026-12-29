@@ -17,6 +17,7 @@ import {
   BOOT_VIVA_MERCHANT_ID,
   BOOT_VIVA_SOURCE_CODE,
 } from '../env';
+import { dbService, type ReferenceCenter } from '../db/db.service';
 
 /** Ελάχιστο ποσό χρέωσης κάρτας σε EUR */
 export const VIVA_MIN_AMOUNT = 0.5;
@@ -51,6 +52,16 @@ export class VivaPaymentError extends Error {
   }
 }
 
+/** Πλήρης διαμόρφωση Viva (global env ή per-center από τα κέντρα αναφοράς) */
+export interface VivaConfig {
+  environment: VivaEnvironment;
+  clientId: string;
+  clientSecret: string;
+  merchantId: string;
+  apiKey: string;
+  sourceCode: string;
+}
+
 export function getVivaEnvironment(): VivaEnvironment {
   return BOOT_VIVA_ENVIRONMENT === 'live' ? 'live' : 'demo';
 }
@@ -61,24 +72,121 @@ export function getVivaFrontendUrl(): string {
   return raw.replace(/\/+$/, '') || 'http://localhost:3000';
 }
 
-/** Έχει ρυθμιστεί το Smart Checkout (OAuth2 client credentials); */
+/** Ρυθμίσεις Viva από τα env vars του API (fallback για κέντρα χωρίς δικά τους κλειδιά) */
+export function getGlobalVivaConfig(): VivaConfig {
+  return {
+    environment: getVivaEnvironment(),
+    clientId: BOOT_VIVA_CLIENT_ID,
+    clientSecret: BOOT_VIVA_CLIENT_SECRET,
+    merchantId: BOOT_VIVA_MERCHANT_ID,
+    apiKey: BOOT_VIVA_API_KEY,
+    sourceCode: BOOT_VIVA_SOURCE_CODE,
+  };
+}
+
+function trimmedConfigValue(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Επαρκεί η διαμόρφωση για Smart Checkout (OAuth2 client credentials); */
+export function isVivaConfigComplete(config: VivaConfig | null | undefined): boolean {
+  return Boolean(config && config.clientId && config.clientSecret);
+}
+
+/**
+ * Ρυθμίσεις Viva για ένα κέντρο αναφοράς.
+ * Επιστρέφει null αν το κέντρο δεν έχει δικά του Viva credentials (→ global fallback).
+ */
+export function getVivaConfigFromCenter(
+  center: ReferenceCenter | null | undefined,
+  fallback: VivaConfig = getGlobalVivaConfig(),
+): VivaConfig | null {
+  if (!center) return null;
+  const cfg = center.config || {};
+  const clientId = trimmedConfigValue(cfg.vivaClientId);
+  const clientSecret = trimmedConfigValue(cfg.vivaClientSecret);
+  if (!clientId || !clientSecret) return null;
+
+  const envRaw = trimmedConfigValue(cfg.vivaEnvironment).toLowerCase();
+  const environment: VivaEnvironment =
+    envRaw === 'live' ? 'live' : envRaw === 'demo' ? 'demo' : fallback.environment;
+
+  return {
+    environment,
+    clientId,
+    clientSecret,
+    merchantId: trimmedConfigValue(cfg.vivaMerchantId) || fallback.merchantId,
+    apiKey: trimmedConfigValue(cfg.vivaApiKey) || fallback.apiKey,
+    sourceCode: trimmedConfigValue(cfg.vivaSourceCode) || fallback.sourceCode,
+  };
+}
+
+/** Όλα τα ενεργά Viva configs: global (αν υπάρχει) + όσα κέντρα έχουν δικά τους κλειδιά */
+export async function getAllVivaConfigs(): Promise<VivaConfig[]> {
+  const global = getGlobalVivaConfig();
+  const configs: VivaConfig[] = [];
+  const seen = new Set<string>();
+  const add = (config: VivaConfig | null | undefined) => {
+    if (!isVivaConfigComplete(config)) return;
+    const key = `${config!.environment}|${config!.clientId}|${config!.merchantId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    configs.push(config!);
+  };
+
+  add(global);
+  try {
+    const centers = await dbService.listReferenceCenters();
+    for (const center of centers) {
+      add(getVivaConfigFromCenter(center, global));
+    }
+  } catch (error: any) {
+    console.warn('Viva configs lookup failed:', error?.message || error);
+  }
+  return configs;
+}
+
+/** Υπάρχει έστω ένα ρυθμισμένο Viva config (global ή κέντρο); */
+export async function hasVivaConfig(): Promise<boolean> {
+  return (await getAllVivaConfigs()).length > 0;
+}
+
+/** Viva config για κίνηση ταμείου: κλειδιά κέντρου αναφοράς αν υπάρχουν, αλλιώς global */
+export async function getVivaConfigForEntry(entry: {
+  partyType?: string;
+  partyId?: string;
+  source?: { centerId?: string };
+}): Promise<VivaConfig> {
+  const global = getGlobalVivaConfig();
+  const centerId =
+    entry.partyType === 'reference_center' && entry.partyId
+      ? entry.partyId
+      : entry.source?.centerId;
+  if (!centerId) return global;
+
+  try {
+    const center = await dbService.getReferenceCenter(centerId);
+    const config = getVivaConfigFromCenter(center, global);
+    if (config) return config;
+  } catch (error: any) {
+    console.warn('Viva center config lookup failed:', error?.message || error);
+  }
+  return global;
+}
+
+/** Έχει ρυθμιστεί το Smart Checkout (OAuth2 client credentials) από env; */
 export function isVivaConfigured(): boolean {
   return Boolean(BOOT_VIVA_CLIENT_ID && BOOT_VIVA_CLIENT_SECRET);
 }
 
-/** Υπάρχουν credentials για το webhook verification key; */
+/** Υπάρχουν credentials για το webhook verification key (env); */
 export function isVivaWebhookConfigured(): boolean {
   return (
     isVivaConfigured() || Boolean(BOOT_VIVA_MERCHANT_ID && BOOT_VIVA_API_KEY)
   );
 }
 
-let tokenCache: {
-  token: string;
-  expiresAt: number;
-  environment: VivaEnvironment;
-  clientId: string;
-} | null = null;
+const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 
 async function fetchWithTimeout(
   url: string,
@@ -128,27 +236,26 @@ function pickVivaErrorMessage(body: any): string {
   return '';
 }
 
-/** OAuth2 access token (client_credentials) με cache μέχρι τη λήξη του */
-export async function getVivaAccessToken(): Promise<string> {
-  if (!isVivaConfigured()) {
+/** OAuth2 access token (client_credentials) με cache ανά config μέχρι τη λήξη του */
+export async function getVivaAccessToken(
+  config: VivaConfig = getGlobalVivaConfig(),
+): Promise<string> {
+  if (!isVivaConfigComplete(config)) {
     throw new VivaPaymentError(
       'VIVA_NOT_CONFIGURED',
-      'Τα VIVA_CLIENT_ID / VIVA_CLIENT_SECRET δεν έχουν οριστεί στο περιβάλλον του API',
+      'Δεν είναι ρυθμισμένα Viva credentials (client id / client secret)',
     );
   }
 
-  const environment = getVivaEnvironment();
-  if (
-    tokenCache &&
-    tokenCache.environment === environment &&
-    tokenCache.clientId === BOOT_VIVA_CLIENT_ID &&
-    Date.now() < tokenCache.expiresAt
-  ) {
-    return tokenCache.token;
+  const environment = config.environment;
+  const cacheKey = `${environment}|${config.clientId}`;
+  const cached = tokenCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.token;
   }
 
   const basic = Buffer.from(
-    `${BOOT_VIVA_CLIENT_ID}:${BOOT_VIVA_CLIENT_SECRET}`,
+    `${config.clientId}:${config.clientSecret}`,
     'utf8',
   ).toString('base64');
 
@@ -186,21 +293,21 @@ export async function getVivaAccessToken(): Promise<string> {
   }
 
   const expiresIn = Number(data.expires_in) || 3600;
-  tokenCache = {
-    token: data.access_token,
+  const token = data.access_token;
+  tokenCache.set(cacheKey, {
+    token,
     expiresAt: Date.now() + Math.max(30, expiresIn - 60) * 1000,
-    environment,
-    clientId: BOOT_VIVA_CLIENT_ID,
-  };
-  return tokenCache.token;
+  });
+  return token;
 }
 
 async function vivaApiRequest<T>(
   path: string,
   init: { method?: string; body?: unknown } = {},
+  config: VivaConfig = getGlobalVivaConfig(),
 ): Promise<T> {
-  const environment = getVivaEnvironment();
-  const token = await getVivaAccessToken();
+  const environment = config.environment;
+  const token = await getVivaAccessToken(config);
 
   const res = await fetchWithTimeout(`${HOSTS[environment].api}${path}`, {
     method: init.method || 'GET',
@@ -259,7 +366,14 @@ export interface FinanceVivaOrderResult {
 /** Δημιουργία payment order στη Viva Smart Checkout για εξόφληση κίνησης ταμείου */
 export async function createFinancePaymentOrder(
   input: FinanceVivaOrderInput,
+  config: VivaConfig = getGlobalVivaConfig(),
 ): Promise<FinanceVivaOrderResult> {
+  if (!isVivaConfigComplete(config)) {
+    throw new VivaPaymentError(
+      'VIVA_NOT_CONFIGURED',
+      'Δεν είναι ρυθμισμένα Viva credentials (client id / client secret)',
+    );
+  }
   if (!Number.isFinite(input.amount) || input.amount < VIVA_MIN_AMOUNT) {
     throw new VivaPaymentError(
       'AMOUNT_TOO_SMALL',
@@ -267,7 +381,7 @@ export async function createFinancePaymentOrder(
     );
   }
 
-  const environment = getVivaEnvironment();
+  const environment = config.environment;
   const amountCents = Math.round(input.amount * 100);
 
   const customerTrns =
@@ -285,11 +399,12 @@ export async function createFinancePaymentOrder(
     // Το merchantTrns ταυτοποιεί την κίνηση ταμείου (επιστρέφεται από το Viva)
     merchantTrns: input.entryId,
   };
-  if (BOOT_VIVA_SOURCE_CODE) payload.sourceCode = BOOT_VIVA_SOURCE_CODE;
+  if (config.sourceCode) payload.sourceCode = config.sourceCode;
 
   const data = await vivaApiRequest<{ orderCode?: string | number; redirectTo?: string }>(
     '/checkout/v2/orders',
     { method: 'POST', body: payload },
+    config,
   );
 
   const orderCode =
@@ -341,9 +456,9 @@ export function isVivaTransactionPaid(transaction: VivaTransaction): boolean {
   return transaction.statusId.toUpperCase() === 'F';
 }
 
-/** Ανάκτηση συναλλαγής από το Viva (πηγή αλήθειας, ποτέ μόνο το redirect/webhook) */
-export async function retrieveVivaTransaction(
+async function retrieveVivaTransactionWithConfig(
   transactionId: string,
+  config: VivaConfig,
 ): Promise<VivaTransaction> {
   const id = String(transactionId || '').trim();
   if (!id) {
@@ -352,6 +467,8 @@ export async function retrieveVivaTransaction(
 
   const data = await vivaApiRequest<any>(
     `/checkout/v2/transactions/${encodeURIComponent(id)}`,
+    {},
+    config,
   );
   if (!data || typeof data !== 'object') {
     throw new VivaPaymentError(
@@ -404,24 +521,54 @@ export async function retrieveVivaTransaction(
   };
 }
 
-let webhookKeyCache: { key: string; environment: VivaEnvironment } | null = null;
-
 /**
- * Το κλειδί που πρέπει να επιστρέψει το webhook endpoint ({"Key": "..."})
- * όταν το Viva κάνει verify το URL μας.
+ * Ανάκτηση συναλλαγής από το Viva (πηγή αλήθειας, ποτέ μόνο το redirect/webhook).
+ * Αν δεν δοθεί config, δοκιμάζει όλα τα ρυθμισμένα Viva configs (global + κέντρα).
  */
-export async function getVivaWebhookKey(): Promise<string> {
-  const environment = getVivaEnvironment();
-  if (webhookKeyCache && webhookKeyCache.environment === environment) {
+export async function retrieveVivaTransaction(
+  transactionId: string,
+  config?: VivaConfig,
+): Promise<VivaTransaction> {
+  if (config) return retrieveVivaTransactionWithConfig(transactionId, config);
+
+  const configs = await getAllVivaConfigs();
+  if (configs.length === 0) {
+    throw new VivaPaymentError(
+      'VIVA_NOT_CONFIGURED',
+      'Δεν είναι ρυθμισμένα κλειδιά Viva (env ή κέντρα αναφοράς)',
+    );
+  }
+
+  let lastError: unknown;
+  for (const cfg of configs) {
+    try {
+      return await retrieveVivaTransactionWithConfig(transactionId, cfg);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (lastError instanceof VivaPaymentError) throw lastError;
+  throw new VivaPaymentError(
+    'VIVA_TRANSACTION_ERROR',
+    (lastError as any)?.message || 'Η συναλλαγή Viva δεν βρέθηκε',
+  );
+}
+
+let webhookKeyCache: { key: string; cacheKey: string } | null = null;
+
+async function getVivaWebhookKeyForConfig(config: VivaConfig): Promise<string> {
+  const environment = config.environment;
+  const cacheKey = `${environment}|${config.clientId}|${config.merchantId}`;
+  if (webhookKeyCache && webhookKeyCache.cacheKey === cacheKey) {
     return webhookKeyCache.key;
   }
 
   // Νέο endpoint (Bearer OAuth2)
   try {
-    const data = await vivaApiRequest<any>('/acquiring/v1/webhooks/token');
+    const data = await vivaApiRequest<any>('/acquiring/v1/webhooks/token', {}, config);
     const key = data?.key ?? data?.Key;
     if (typeof key === 'string' && key) {
-      webhookKeyCache = { key, environment };
+      webhookKeyCache = { key, cacheKey };
       return key;
     }
   } catch {
@@ -429,15 +576,15 @@ export async function getVivaWebhookKey(): Promise<string> {
   }
 
   // Παλιό endpoint (Basic Merchant ID : API Key)
-  if (!BOOT_VIVA_MERCHANT_ID || !BOOT_VIVA_API_KEY) {
+  if (!config.merchantId || !config.apiKey) {
     throw new VivaPaymentError(
       'VIVA_WEBHOOK_NOT_CONFIGURED',
-      'Λείπουν τα VIVA_MERCHANT_ID / VIVA_API_KEY για το webhook key',
+      'Λείπουν Merchant ID / API Key για το Viva webhook key',
     );
   }
 
   const basic = Buffer.from(
-    `${BOOT_VIVA_MERCHANT_ID}:${BOOT_VIVA_API_KEY}`,
+    `${config.merchantId}:${config.apiKey}`,
     'utf8',
   ).toString('base64');
 
@@ -467,8 +614,36 @@ export async function getVivaWebhookKey(): Promise<string> {
     );
   }
 
-  webhookKeyCache = { key, environment };
+  webhookKeyCache = { key, cacheKey };
   return key;
+}
+
+/**
+ * Το κλειδί που πρέπει να επιστρέψει το webhook endpoint ({"Key": "..."})
+ * όταν το Viva κάνει verify το URL μας.
+ */
+export async function getVivaWebhookKey(config?: VivaConfig): Promise<string> {
+  const configs = config ? [config] : await getAllVivaConfigs();
+  if (configs.length === 0) {
+    throw new VivaPaymentError(
+      'VIVA_WEBHOOK_NOT_CONFIGURED',
+      'Δεν είναι ρυθμισμένα κλειδιά Viva για το webhook key',
+    );
+  }
+
+  let lastError: unknown;
+  for (const cfg of configs) {
+    try {
+      return await getVivaWebhookKeyForConfig(cfg);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (lastError instanceof VivaPaymentError) throw lastError;
+  throw new VivaPaymentError(
+    'VIVA_WEBHOOK_KEY_ERROR',
+    (lastError as any)?.message || 'Αποτυχία λήψης webhook key από το Viva',
+  );
 }
 
 export interface VivaWebhookEvent {

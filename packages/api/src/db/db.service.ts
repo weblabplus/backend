@@ -2389,6 +2389,23 @@ export interface ReferenceCenter {
     barcodeHeightMm?: number;
     barcodeShowText?: boolean;
     barcodeCopies?: number;
+    /** Στοιχεία κέντρου — εμφανίζονται στην απόδειξη πληρωμής */
+    vatNumber?: string;
+    taxOffice?: string;
+    address?: string;
+    city?: string;
+    postalCode?: string;
+    phone?: string;
+    email?: string;
+    website?: string;
+    logoUrl?: string;
+    /** Viva Payments — κλειδιά ανά κέντρο (override των καθολικών env) */
+    vivaEnvironment?: 'demo' | 'live' | '';
+    vivaMerchantId?: string;
+    vivaApiKey?: string;
+    vivaClientId?: string;
+    vivaClientSecret?: string;
+    vivaSourceCode?: string;
     [key: string]: any;
   };
   active: boolean;

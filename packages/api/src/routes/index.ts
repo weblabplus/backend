@@ -76,10 +76,12 @@ import {
   parseVivaWebhookEvent,
   isVivaTransactionPaid,
   describeVivaError,
-  isVivaConfigured,
-  isVivaWebhookConfigured,
   getVivaEnvironment,
   getVivaFrontendUrl,
+  getVivaConfigForEntry,
+  isVivaConfigComplete,
+  hasVivaConfig,
+  getAllVivaConfigs,
   VIVA_MIN_AMOUNT,
   type VivaTransaction,
 } from '../services/viva.service';
@@ -4149,7 +4151,18 @@ app.get('/api/reference-centers', authMiddleware(), async (req: Request, res: Re
     res.json({
       centers: configured.map(center => {
         const merged = { ...center.config, ...(overrides[center.id] || {}) };
-        const { password, documentsPassword, resultsToken, ...safeConfig } = merged;
+        const {
+          password,
+          documentsPassword,
+          resultsToken,
+          vivaApiKey,
+          vivaClientSecret,
+          vivaMerchantId,
+          vivaClientId,
+          vivaSourceCode,
+          vivaEnvironment,
+          ...safeConfig
+        } = merged;
         return {
           ...center,
           config: {
@@ -4187,6 +4200,21 @@ app.get(
             hasDocumentsPassword: Boolean(center.config?.documentsPassword),
             requestType: center.config?.requestType || '',
             requiresUser: Boolean(center.config?.requiresUser),
+            vatNumber: center.config?.vatNumber || '',
+            taxOffice: center.config?.taxOffice || '',
+            address: center.config?.address || '',
+            city: center.config?.city || '',
+            postalCode: center.config?.postalCode || '',
+            phone: center.config?.phone || '',
+            email: center.config?.email || '',
+            website: center.config?.website || '',
+            logoUrl: center.config?.logoUrl || '',
+            vivaEnvironment: center.config?.vivaEnvironment || '',
+            vivaMerchantId: center.config?.vivaMerchantId || '',
+            vivaClientId: center.config?.vivaClientId || '',
+            vivaSourceCode: center.config?.vivaSourceCode || '',
+            hasVivaApiKey: Boolean(center.config?.vivaApiKey),
+            hasVivaClientSecret: Boolean(center.config?.vivaClientSecret),
           },
         })),
       });
@@ -4537,22 +4565,53 @@ app.put(
         'documentsUrl',
         'documentsUsername',
         'documentsPassword',
+        'vatNumber',
+        'taxOffice',
+        'address',
+        'city',
+        'postalCode',
+        'phone',
+        'email',
+        'website',
+        'logoUrl',
+        'vivaEnvironment',
+        'vivaMerchantId',
+        'vivaApiKey',
+        'vivaClientId',
+        'vivaClientSecret',
+        'vivaSourceCode',
       ];
       const globalPatch: Record<string, any> = {};
       if (config && typeof config === 'object') {
         for (const key of GLOBAL_KEYS) {
-          if (config[key] !== undefined) globalPatch[key] = config[key];
+          if (config[key] === undefined) continue;
+          if (key === 'requiresUser') {
+            globalPatch[key] = Boolean(config[key]);
+            continue;
+          }
+          globalPatch[key] = String(config[key] ?? '').trim();
+        }
+        if (globalPatch.vivaEnvironment !== undefined) {
+          const env = String(globalPatch.vivaEnvironment).toLowerCase();
+          if (env !== '' && env !== 'demo' && env !== 'live') {
+            res.status(400).json({
+              error: 'Μη έγκυρο Viva environment (demo / live)',
+              code: 'VALIDATION_ERROR',
+            });
+            return;
+          }
+          globalPatch.vivaEnvironment = env;
         }
       }
 
-      const saved = await dbService.saveReferenceCenter({
+      await dbService.saveReferenceCenter({
         ...existing,
         ...(name !== undefined ? { name: String(name).trim() } : {}),
         ...(url !== undefined ? { url: String(url).trim() } : {}),
         ...(active !== undefined ? { active: Boolean(active) } : {}),
         ...(config !== undefined ? { config: { ...existing.config, ...globalPatch } } : {}),
       });
-      res.json({ message: 'Το κέντρο αναφοράς αποθηκεύτηκε', center: saved });
+      res.json({ message: 'Το κέντρο αναφοράς αποθηκεύτηκε' });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -5136,7 +5195,7 @@ app.get('/api/finance/viva/return', async (req: Request, res: Response) => {
     res.redirect(302, `${frontend}/finance${qs ? `?${qs}` : ''}`);
   };
 
-  if (!isVivaConfigured() || !transactionId) {
+  if (!(await hasVivaConfig()) || !transactionId) {
     redirectToFinance({ viva: 'cancel' });
     return;
   }
@@ -5175,11 +5234,12 @@ app.get('/api/finance/viva/cancel', (_req: Request, res: Response) => {
   res.redirect(302, `${getVivaFrontendUrl()}/finance?viva=cancel`);
 });
 
-/** GET /api/finance/viva/status — αν είναι ρυθμισμένες οι πληρωμές Viva */
-app.get('/api/finance/viva/status', authMiddleware(), (_req: Request, res: Response) => {
+/** GET /api/finance/viva/status — αν είναι ρυθμισμένες οι πληρωμές Viva (env ή κέντρα) */
+app.get('/api/finance/viva/status', authMiddleware(), async (_req: Request, res: Response) => {
+  const configs = await getAllVivaConfigs();
   res.json({
-    configured: isVivaConfigured(),
-    webhookConfigured: isVivaWebhookConfigured(),
+    configured: configs.length > 0,
+    webhookConfigured: configs.length > 0,
     environment: getVivaEnvironment(),
     minAmount: VIVA_MIN_AMOUNT,
   });
@@ -5191,7 +5251,7 @@ app.get(
   authMiddleware(),
   async (req: Request, res: Response) => {
     try {
-      if (!isVivaConfigured()) {
+      if (!(await hasVivaConfig())) {
         res.status(503).json({
           error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
           code: 'VIVA_NOT_CONFIGURED',
@@ -5217,6 +5277,27 @@ app.get(
         return;
       }
 
+      const centerId =
+        entry.partyType === 'reference_center' && entry.partyId
+          ? entry.partyId
+          : entry.source?.centerId;
+      const referenceCenter = centerId ? await dbService.getReferenceCenter(centerId) : null;
+      const center = referenceCenter
+        ? {
+            id: referenceCenter.id,
+            name: referenceCenter.name,
+            vatNumber: referenceCenter.config?.vatNumber || '',
+            taxOffice: referenceCenter.config?.taxOffice || '',
+            address: referenceCenter.config?.address || '',
+            city: referenceCenter.config?.city || '',
+            postalCode: referenceCenter.config?.postalCode || '',
+            phone: referenceCenter.config?.phone || '',
+            email: referenceCenter.config?.email || '',
+            website: referenceCenter.config?.website || '',
+            logoUrl: referenceCenter.config?.logoUrl || '',
+          }
+        : null;
+
       res.json({
         transaction,
         entry: {
@@ -5226,6 +5307,7 @@ app.get(
           amount: entry.amount,
           paidAmount: entry.paidAmount,
         },
+        center,
       });
     } catch (error: any) {
       const info = describeVivaError(error);
@@ -5254,7 +5336,7 @@ app.get('/api/finance/viva/webhook', async (_req: Request, res: Response) => {
 /** POST /api/finance/viva/webhook — ειδοποιήσεις πληρωμών Viva */
 app.post('/api/finance/viva/webhook', async (req: Request, res: Response) => {
   try {
-    if (!isVivaConfigured()) {
+    if (!(await hasVivaConfig())) {
       res.status(503).json({
         error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
         code: 'VIVA_NOT_CONFIGURED',
@@ -5307,7 +5389,7 @@ app.post(
   authMiddleware(),
   async (req: Request, res: Response) => {
     try {
-      if (!isVivaConfigured()) {
+      if (!(await hasVivaConfig())) {
         res.status(503).json({
           error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
           code: 'VIVA_NOT_CONFIGURED',
@@ -5363,15 +5445,28 @@ app.post(
         return;
       }
 
-      const order = await createFinancePaymentOrder({
-        entryId: entry.id,
-        partyName: entry.partyName,
-        description: entry.description,
-        amount: requested,
-        origin: resolveFrontendOrigin(req),
-        customerEmail: req.user?.email,
-        customerName: req.user?.displayName || req.user?.email,
-      });
+      const vivaConfig = await getVivaConfigForEntry(entry);
+      if (!isVivaConfigComplete(vivaConfig)) {
+        res.status(503).json({
+          error:
+            'Δεν είναι ρυθμισμένα κλειδιά Viva για το κέντρο αναφοράς (ή καθολικά στο API)',
+          code: 'VIVA_NOT_CONFIGURED',
+        });
+        return;
+      }
+
+      const order = await createFinancePaymentOrder(
+        {
+          entryId: entry.id,
+          partyName: entry.partyName,
+          description: entry.description,
+          amount: requested,
+          origin: resolveFrontendOrigin(req),
+          customerEmail: req.user?.email,
+          customerName: req.user?.displayName || req.user?.email,
+        },
+        vivaConfig,
+      );
 
       res.status(201).json({ orderCode: order.orderCode, url: order.url, amount: requested });
     } catch (error: any) {
@@ -5388,7 +5483,7 @@ app.post(
   authMiddleware(),
   async (req: Request, res: Response) => {
     try {
-      if (!isVivaConfigured()) {
+      if (!(await hasVivaConfig())) {
         res.status(503).json({
           error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
           code: 'VIVA_NOT_CONFIGURED',
@@ -5451,7 +5546,7 @@ app.post(
 /** POST /api/finance/viva/verify — επαλήθευση συναλλαγής (entry id από το merchantTrns) */
 app.post('/api/finance/viva/verify', authMiddleware(), async (req: Request, res: Response) => {
   try {
-    if (!isVivaConfigured()) {
+    if (!(await hasVivaConfig())) {
       res.status(503).json({
         error: 'Οι πληρωμές Viva δεν είναι ρυθμισμένες',
         code: 'VIVA_NOT_CONFIGURED',
