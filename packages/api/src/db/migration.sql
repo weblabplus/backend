@@ -354,3 +354,61 @@ CREATE TABLE IF NOT EXISTS referral_attachments (
 
 CREATE INDEX IF NOT EXISTS idx_referral_attachments_referral ON referral_attachments(referral_id);
 
+-- ============================================================
+-- Τιμολόγηση μονάδων υγείας (πλατφόρμα → μονάδα)
+-- ============================================================
+
+ALTER TABLE finance_entries ADD COLUMN IF NOT EXISTS health_unit_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_finance_entries_health_unit ON finance_entries(health_unit_id);
+
+-- Χρεώσιμες υπηρεσίες (κατάλογος από admin → Οικονομικά)
+CREATE TABLE IF NOT EXISTS billing_services (
+  id          TEXT PRIMARY KEY,
+  code        TEXT NOT NULL UNIQUE,
+  name        TEXT NOT NULL,
+  description TEXT,
+  price       NUMERIC(12,2) NOT NULL DEFAULT 0,
+  active      BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at  TIMESTAMPTZ
+);
+
+-- Τρόπος χρέωσης ανά μονάδα υγείας (admin → Μονάδες υγείας)
+CREATE TABLE IF NOT EXISTS health_unit_billing (
+  unit_id             TEXT PRIMARY KEY,
+  unit_code           TEXT,
+  unit_name           TEXT,
+  billing_mode        TEXT NOT NULL DEFAULT 'none', -- none | subscription | percentage
+  contract_start_date DATE,
+  percentage_rate     NUMERIC(7,4) NOT NULL DEFAULT 0.03,
+  service_ids         JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at          TIMESTAMPTZ
+);
+
+-- Τιμολόγια ανά μονάδα/περίοδο (μία φορά τον μήνα, για τον προηγούμενο μήνα)
+CREATE TABLE IF NOT EXISTS billing_invoices (
+  id               TEXT PRIMARY KEY,
+  invoice_number   TEXT NOT NULL UNIQUE,
+  unit_id          TEXT NOT NULL,
+  unit_code        TEXT,
+  unit_name        TEXT NOT NULL,
+  period           TEXT NOT NULL,              -- YYYY-MM
+  period_start     DATE NOT NULL,
+  period_end       DATE NOT NULL,
+  issue_date       DATE NOT NULL,
+  due_date         DATE,
+  billing_mode     TEXT NOT NULL,              -- subscription | percentage
+  lines            JSONB NOT NULL DEFAULT '[]'::jsonb,
+  details          JSONB NOT NULL DEFAULT '{}'::jsonb,
+  subtotal         NUMERIC(12,2) NOT NULL DEFAULT 0,
+  amount           NUMERIC(12,2) NOT NULL DEFAULT 0,
+  currency         TEXT NOT NULL DEFAULT 'EUR',
+  finance_entry_id TEXT,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (unit_id, period)
+);
+CREATE INDEX IF NOT EXISTS idx_billing_invoices_unit ON billing_invoices(unit_id);
+CREATE INDEX IF NOT EXISTS idx_billing_invoices_period ON billing_invoices(period);
+CREATE INDEX IF NOT EXISTS idx_billing_invoices_finance_entry ON billing_invoices(finance_entry_id);
+

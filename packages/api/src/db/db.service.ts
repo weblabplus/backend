@@ -1777,7 +1777,7 @@ export class DbService {
 
   /** Διαθέσιμα έτη κινήσεων (για την εξαγωγή/εκτύπωση ανά έτος) */
   async listFinanceEntryYears(
-    filters: { doctorId?: string; partyType?: string; direction?: string } = {}
+    filters: { doctorId?: string; partyType?: string; direction?: string; healthUnitIds?: string[] } = {}
   ): Promise<Array<{ year: string; count: number }>> {
     if (!this.pool) return [];
 
@@ -1807,6 +1807,8 @@ export class DbService {
       patientId?: string;
       referralId?: string;
       doctorId?: string;
+      /** Μονάδες υγείας στις οποίες ανήκει ο χρήστης (για τιμολόγια πλατφόρμας) */
+      healthUnitIds?: string[];
       dueFrom?: string;
       dueTo?: string;
       /** Έτος έκδοσης (YYYY) */
@@ -1829,8 +1831,27 @@ export class DbService {
     if (filters.patientId) addCondition(index => `patient_id = $${index}`, filters.patientId);
     if (filters.referralId) addCondition(index => `referral_id = $${index}`, filters.referralId);
     if (filters.doctorId) {
-      // Κινήσεις χωρίς doctor_id (π.χ. συγχρονισμένες από κέντρα) είναι κοινές για το εργαστήριο
-      addCondition(index => `(doctor_id = $${index} OR doctor_id IS NULL)`, filters.doctorId);
+      const unitIds = (filters.healthUnitIds || []).filter(Boolean);
+      const ownOrShared = `(doctor_id = $${values.length + 1} OR (doctor_id IS NULL AND health_unit_id IS NULL))`;
+      if (unitIds.length > 0) {
+        values.push(filters.doctorId);
+        const doctorIdx = values.length;
+        const placeholders = unitIds.map(unitId => {
+          values.push(unitId);
+          return `$${values.length}`;
+        });
+        conditions.push(
+          `((doctor_id = $${doctorIdx} OR (doctor_id IS NULL AND health_unit_id IS NULL)) OR health_unit_id IN (${placeholders.join(', ')}))`
+        );
+      } else {
+        addCondition(() => ownOrShared, filters.doctorId);
+      }
+    } else if (filters.healthUnitIds && filters.healthUnitIds.length > 0) {
+      const placeholders = filters.healthUnitIds.map(unitId => {
+        values.push(unitId);
+        return `$${values.length}`;
+      });
+      conditions.push(`health_unit_id IN (${placeholders.join(', ')})`);
     }
     if (filters.dueFrom) addCondition(index => `due_date >= $${index}`, filters.dueFrom);
     if (filters.dueTo) addCondition(index => `due_date <= $${index}`, filters.dueTo);
@@ -1865,6 +1886,7 @@ export class DbService {
       patientId?: string;
       referralId?: string;
       doctorId?: string;
+      healthUnitIds?: string[];
       /** Φίλτρο ημερομηνίας λήξης (YYYY-MM-DD) */
       dueFrom?: string;
       dueTo?: string;
@@ -1894,6 +1916,7 @@ export class DbService {
       patientId?: string;
       referralId?: string;
       doctorId?: string;
+      healthUnitIds?: string[];
       dueFrom?: string;
       dueTo?: string;
       /** Έτος έκδοσης (YYYY) */
@@ -1976,7 +1999,7 @@ export class DbService {
   }
 
   /** Σύνολα οφειλών/απαιτήσεων με SQL aggregation (χωρίς φόρτωση όλων των γραμμών) */
-  async getFinanceSummary(filters: { doctorId?: string } = {}): Promise<{
+  async getFinanceSummary(filters: { doctorId?: string; healthUnitIds?: string[] } = {}): Promise<{
     totals: {
       debts: number;
       debtsPaid: number;
@@ -2153,8 +2176,8 @@ export class DbService {
     await this.pool.query(
       `INSERT INTO finance_entries
          (id, direction, party_type, party_id, party_name, patient_id, referral_id,
-          doctor_id, status, amount, paid_amount, issue_date, due_date, data, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),NOW())
+          doctor_id, health_unit_id, status, amount, paid_amount, issue_date, due_date, data, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NOW(),NOW())
        ON CONFLICT (id) DO UPDATE SET
          direction = EXCLUDED.direction,
          party_type = EXCLUDED.party_type,
@@ -2163,6 +2186,7 @@ export class DbService {
          patient_id = EXCLUDED.patient_id,
          referral_id = EXCLUDED.referral_id,
          doctor_id = EXCLUDED.doctor_id,
+         health_unit_id = EXCLUDED.health_unit_id,
          status = EXCLUDED.status,
          amount = EXCLUDED.amount,
          paid_amount = EXCLUDED.paid_amount,
@@ -2179,6 +2203,7 @@ export class DbService {
         entry.patientId || null,
         entry.referralId || null,
         entry.doctorId || null,
+        entry.healthUnitId || null,
         entry.status,
         entry.amount,
         entry.paidAmount,
@@ -2197,7 +2222,7 @@ export class DbService {
   async saveFinanceEntries(entries: FinanceEntry[]): Promise<number> {
     if (!this.pool || entries.length === 0) return 0;
 
-    const columnsPerRow = 14;
+    const columnsPerRow = 15;
     const values: any[] = [];
     const rows: string[] = [];
 
@@ -2205,7 +2230,7 @@ export class DbService {
       const base = index * columnsPerRow;
       rows.push(
         `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},$${base + 6},$${base + 7},` +
-          `$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12},$${base + 13},$${base + 14},NOW(),NOW())`
+          `$${base + 8},$${base + 9},$${base + 10},$${base + 11},$${base + 12},$${base + 13},$${base + 14},$${base + 15},NOW(),NOW())`
       );
       values.push(
         entry.id,
@@ -2216,6 +2241,7 @@ export class DbService {
         entry.patientId || null,
         entry.referralId || null,
         entry.doctorId || null,
+        entry.healthUnitId || null,
         entry.status,
         entry.amount,
         entry.paidAmount,
@@ -2228,7 +2254,7 @@ export class DbService {
     await this.pool.query(
       `INSERT INTO finance_entries
          (id, direction, party_type, party_id, party_name, patient_id, referral_id,
-          doctor_id, status, amount, paid_amount, issue_date, due_date, data, created_at, updated_at)
+          doctor_id, health_unit_id, status, amount, paid_amount, issue_date, due_date, data, created_at, updated_at)
        VALUES ${rows.join(',')}
        ON CONFLICT (id) DO UPDATE SET
          direction = EXCLUDED.direction,
@@ -2238,6 +2264,7 @@ export class DbService {
          patient_id = EXCLUDED.patient_id,
          referral_id = EXCLUDED.referral_id,
          doctor_id = EXCLUDED.doctor_id,
+         health_unit_id = EXCLUDED.health_unit_id,
          status = EXCLUDED.status,
          amount = EXCLUDED.amount,
          paid_amount = EXCLUDED.paid_amount,
@@ -2284,7 +2311,7 @@ export class DbService {
 export type FinanceDirection = 'debt' | 'receivable';
 
 /** Αντισυμβαλλόμενος κίνησης ταμείου */
-export type FinancePartyType = 'reference_center' | 'payer' | 'patient';
+export type FinancePartyType = 'reference_center' | 'payer' | 'patient' | 'health_unit';
 
 /** Κατάσταση κίνησης ταμείου */
 export type FinanceEntryStatus = 'pending' | 'partial' | 'settled' | 'cancelled';
@@ -2328,6 +2355,10 @@ export interface FinanceEntry {
   partyType: FinancePartyType;
   partyId?: string;
   partyName: string;
+  /** Μονάδα υγείας στην οποία ανήκει η κίνηση (τιμολόγια πλατφόρμας) */
+  healthUnitId?: string;
+  /** Αριθμός τιμολογίου (για κινήσεις τιμολόγησης) */
+  invoiceNumber?: string;
   patientId?: string;
   patientName?: string;
   referralId?: string;

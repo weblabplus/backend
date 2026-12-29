@@ -62,8 +62,14 @@ export interface VivaConfig {
   sourceCode: string;
 }
 
+function runtimeEnvValue(key: string, fallback: string): string {
+  const raw = process.env[key];
+  return (raw !== undefined ? raw : fallback).trim();
+}
+
 export function getVivaEnvironment(): VivaEnvironment {
-  return BOOT_VIVA_ENVIRONMENT === 'live' ? 'live' : 'demo';
+  const raw = runtimeEnvValue('VIVA_ENVIRONMENT', BOOT_VIVA_ENVIRONMENT || 'demo').toLowerCase();
+  return raw === 'live' ? 'live' : 'demo';
 }
 
 /** Public URL του frontend για το redirect μετά την επιστροφή από Viva */
@@ -72,15 +78,19 @@ export function getVivaFrontendUrl(): string {
   return raw.replace(/\/+$/, '') || 'http://localhost:3000';
 }
 
-/** Ρυθμίσεις Viva από τα env vars του API (fallback για κέντρα χωρίς δικά τους κλειδιά) */
+/**
+ * Ρυθμίσεις Viva της πλατφόρμας (fallback για κέντρα χωρίς δικά τους κλειδιά).
+ * Διαβάζονται δυναμικά από τα env vars ώστε οι αλλαγές από admin → Ρυθμίσεις
+ * να ισχύουν άμεσα χωρίς restart.
+ */
 export function getGlobalVivaConfig(): VivaConfig {
   return {
     environment: getVivaEnvironment(),
-    clientId: BOOT_VIVA_CLIENT_ID,
-    clientSecret: BOOT_VIVA_CLIENT_SECRET,
-    merchantId: BOOT_VIVA_MERCHANT_ID,
-    apiKey: BOOT_VIVA_API_KEY,
-    sourceCode: BOOT_VIVA_SOURCE_CODE,
+    clientId: runtimeEnvValue('VIVA_CLIENT_ID', BOOT_VIVA_CLIENT_ID),
+    clientSecret: runtimeEnvValue('VIVA_CLIENT_SECRET', BOOT_VIVA_CLIENT_SECRET),
+    merchantId: runtimeEnvValue('VIVA_MERCHANT_ID', BOOT_VIVA_MERCHANT_ID),
+    apiKey: runtimeEnvValue('VIVA_API_KEY', BOOT_VIVA_API_KEY),
+    sourceCode: runtimeEnvValue('VIVA_SOURCE_CODE', BOOT_VIVA_SOURCE_CODE),
   };
 }
 
@@ -174,16 +184,16 @@ export async function getVivaConfigForEntry(entry: {
   return global;
 }
 
-/** Έχει ρυθμιστεί το Smart Checkout (OAuth2 client credentials) από env; */
+/** Έχει ρυθμιστεί το Smart Checkout (OAuth2 client credentials); */
 export function isVivaConfigured(): boolean {
-  return Boolean(BOOT_VIVA_CLIENT_ID && BOOT_VIVA_CLIENT_SECRET);
+  const config = getGlobalVivaConfig();
+  return Boolean(config.clientId && config.clientSecret);
 }
 
-/** Υπάρχουν credentials για το webhook verification key (env); */
+/** Υπάρχουν credentials για το webhook verification key (global); */
 export function isVivaWebhookConfigured(): boolean {
-  return (
-    isVivaConfigured() || Boolean(BOOT_VIVA_MERCHANT_ID && BOOT_VIVA_API_KEY)
-  );
+  const config = getGlobalVivaConfig();
+  return isVivaConfigured() || Boolean(config.merchantId && config.apiKey);
 }
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();

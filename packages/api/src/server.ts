@@ -18,6 +18,7 @@ import {
   REFRESH_INTERVAL_MS,
   CONNECTION_TTL_MS,
 } from './services/efulfillment.service';
+import { runScheduledBilling } from './services/billing.service';
 
 const PORT = process.env.PORT || 3001;
 /** Πόσο συχνά ελέγχουμε για ληγμένες συνδέσεις φορέα */
@@ -85,6 +86,12 @@ async function startServer() {
     const loadedHapio = await dbService.loadSettingsIntoEnv('HAPIO_');
     if (loadedHapio > 0) {
       console.log(`⚙️  Φορτώθηκαν ${loadedHapio} ρυθμίσεις Hapio από τη βάση`);
+    }
+
+    // Κλειδιά Viva πλατφόρμας (admin → Ρυθμίσεις) — υπερισχύουν των env vars
+    const loadedViva = await dbService.loadSettingsIntoEnv('VIVA_');
+    if (loadedViva > 0) {
+      console.log(`⚙️  Φορτώθηκαν ${loadedViva} ρυθμίσεις Viva από τη βάση`);
     }
 
     // Api-Key Lab Data Repository από τη βάση (υπερισχύει του .env)
@@ -160,6 +167,29 @@ app.listen(Number(PORT), HOST, () => {
   });
 
   startEfulfillmentScheduler();
+  startBillingScheduler();
+}
+
+/**
+ * Μηνιαία τιμολόγηση μονάδων υγείας: ελέγχει τακτικά και δημιουργεί (idempotent)
+ * τα τιμολόγια του προηγούμενου μήνα. Έτσι καλύπτεται και περίπτωση downtime την 1η.
+ */
+function startBillingScheduler() {
+  const BILLING_TICK_MS = 60 * 60 * 1000;
+  const tick = async () => {
+    try {
+      const result = await runScheduledBilling();
+      if (result.created.length > 0) {
+        console.log(
+          `🧾 Τιμολόγηση ${result.period}: δημιουργήθηκαν ${result.created.length} τιμολόγιο(α)`
+        );
+      }
+    } catch (err: any) {
+      console.warn('Billing scheduler warning:', err?.message || err);
+    }
+  };
+  setTimeout(() => void tick(), 15_000);
+  setInterval(() => void tick(), BILLING_TICK_MS);
 }
 
 /**

@@ -13,6 +13,30 @@ import { corsOptions, getAllowedOrigins, hasPublicOrigin, isDeployed, isLocalCon
 import { DATA_DIR } from '../config/data-dir';
 import { dbService, financeStatusFromAmounts, type FinanceEntry, type FinancePayment, type FinanceEntryStatus } from '../db/db.service';
 import {
+  listBillingServices,
+  createBillingService,
+  updateBillingService,
+  deleteBillingService,
+  listHealthUnits,
+  listUnitBillings,
+  getUnitBilling,
+  saveUnitBilling,
+  listBillingInvoices,
+  getBillingInvoiceById,
+  generateMonthlyInvoices,
+  getUserHealthUnitIds,
+  isValidPeriod,
+  previousPeriod,
+} from '../services/billing.service';
+import {
+  BOOT_VIVA_API_KEY,
+  BOOT_VIVA_CLIENT_ID,
+  BOOT_VIVA_CLIENT_SECRET,
+  BOOT_VIVA_ENVIRONMENT,
+  BOOT_VIVA_MERCHANT_ID,
+  BOOT_VIVA_SOURCE_CODE,
+} from '../env';
+import {
   getAuth,
   getAuthPool,
   getAuthSession,
@@ -77,6 +101,7 @@ import {
   isVivaTransactionPaid,
   describeVivaError,
   getVivaEnvironment,
+  getGlobalVivaConfig,
   getVivaFrontendUrl,
   getVivaConfigForEntry,
   isVivaConfigComplete,
@@ -4750,8 +4775,15 @@ app.get('/api/referrals/:id/analysis', authMiddleware(), async (req: Request, re
 // ============================================================
 
 const FINANCE_DIRECTIONS = ['debt', 'receivable'] as const;
-const FINANCE_PARTY_TYPES = ['reference_center', 'payer', 'patient'] as const;
+const FINANCE_PARTY_TYPES = ['reference_center', 'payer', 'patient', 'health_unit'] as const;
 const FINANCE_STATUSES = ['pending', 'partial', 'settled', 'cancelled'] as const;
+
+/** Μονάδες υγείας του τρέχοντος χρήστη (για ορατότητα τιμολογίων πλατφόρμας) */
+async function getAccessibleHealthUnitIds(req: Request): Promise<string[] | undefined> {
+  if (req.user?.role === 'admin') return undefined;
+  const ids = [req.user?.uid, req.user?.authUserId].filter(Boolean) as string[];
+  return getUserHealthUnitIds(ids);
+}
 
 /** Αυτόματος συγχρονισμός (1η επίσκεψη της ημέρας): τελευταίο 6μηνο */
 const AUTO_SYNC_MONTHS = 6;
@@ -4790,9 +4822,16 @@ function withVivaEntryLock<T>(entryId: string, task: () => Promise<T>): Promise<
   return run;
 }
 
-/** Ο χρήστης μπορεί να διαχειριστεί την κίνηση (οι admins βλέπουν όλες) */
-function canAccessFinanceEntry(req: Request, entry: FinanceEntry): boolean {
-  return req.user?.role === 'admin' || !entry.doctorId || entry.doctorId === req.user?.uid;
+/** Ο χρήστης μπορεί να δει/πληρώσει την κίνηση (οι admins βλέπουν όλες) */
+async function canAccessFinanceEntry(req: Request, entry: FinanceEntry): Promise<boolean> {
+  if (req.user?.role === 'admin') return true;
+  if (!entry.doctorId && !entry.healthUnitId) return true;
+  if (entry.doctorId && entry.doctorId === req.user?.uid) return true;
+  if (entry.healthUnitId) {
+    const ids = [req.user?.uid, req.user?.authUserId].filter(Boolean) as string[];
+    return (await getUserHealthUnitIds(ids)).includes(entry.healthUnitId);
+  }
+  return false;
 }
 
 /**
@@ -4865,6 +4904,7 @@ function parseFinanceAmount(value: any): number | null {
 app.get('/api/finance/entries', authMiddleware(), async (req: Request, res: Response) => {
   try {
     const doctorId = req.user?.role === 'admin' ? undefined : req.user?.uid;
+    const healthUnitIds = await getAccessibleHealthUnitIds(req);
     const direction = String(req.query.direction || '').trim();
     const partyType = String(req.query.partyType || '').trim();
     const status = String(req.query.status || '').trim();
@@ -4878,6 +4918,7 @@ app.get('/api/finance/entries', authMiddleware(), async (req: Request, res: Resp
     const result = await dbService.listFinanceEntriesPage(
       {
         doctorId,
+        healthUnitIds,
         direction: (FINANCE_DIRECTIONS as readonly string[]).includes(direction) ? direction : undefined,
         partyType: (FINANCE_PARTY_TYPES as readonly string[]).includes(partyType) ? partyType : undefined,
         status: (FINANCE_STATUSES as readonly string[]).includes(status) ? status : undefined,
@@ -4905,7 +4946,8 @@ app.get('/api/finance/entries', authMiddleware(), async (req: Request, res: Resp
 app.get('/api/finance/years', authMiddleware(), async (req: Request, res: Response) => {
   try {
     const doctorId = req.user?.role === 'admin' ? undefined : req.user?.uid;
-    const years = await dbService.listFinanceEntryYears({ doctorId });
+    const healthUnitIds = await getAccessibleHealthUnitIds(req);
+    const years = await dbService.listFinanceEntryYears({ doctorId, healthUnitIds });
     res.json({ years });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -4916,8 +4958,9 @@ app.get('/api/finance/years', authMiddleware(), async (req: Request, res: Respon
 app.get('/api/finance/summary', authMiddleware(), async (req: Request, res: Response) => {
   try {
     const doctorId = req.user?.role === 'admin' ? undefined : req.user?.uid;
+    const healthUnitIds = await getAccessibleHealthUnitIds(req);
     // Τα σύνολα υπολογίζονται στη βάση (SQL aggregation) — δεν φορτώνονται όλες οι κινήσεις
-    const summary = await dbService.getFinanceSummary({ doctorId });
+    const summary = await dbService.getFinanceSummary({ doctorId, healthUnitIds });
     res.json(summary);
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -5032,6 +5075,10 @@ app.put('/api/finance/entries/:id', authMiddleware(), async (req: Request, res: 
     const existing = await dbService.getFinanceEntry(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
+      return;
+    }
+    if (req.user?.role !== 'admin' && existing.source?.system === 'platform_billing') {
+      res.status(403).json({ error: 'Τα τιμολόγια πλατφόρμας διαχειρίζονται μόνο από διαχειριστή', code: 'FORBIDDEN' });
       return;
     }
     if (req.user?.role !== 'admin' && existing.doctorId && existing.doctorId !== req.user?.uid) {
@@ -5272,7 +5319,7 @@ app.get(
         res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
         return;
       }
-      if (!canAccessFinanceEntry(req, entry)) {
+      if (!(await canAccessFinanceEntry(req, entry))) {
         res.status(403).json({ error: 'Δεν έχετε πρόσβαση σε αυτή την κίνηση', code: 'FORBIDDEN' });
         return;
       }
@@ -5306,6 +5353,15 @@ app.get(
           description: entry.description,
           amount: entry.amount,
           paidAmount: entry.paidAmount,
+          payments: (entry.payments || []).map(payment => ({
+            id: payment.id,
+            amount: payment.amount,
+            paidAt: payment.paidAt,
+            method: payment.method,
+            createdAt: payment.createdAt,
+            vivaOrderCode: payment.vivaOrderCode,
+            vivaTransactionId: payment.vivaTransactionId,
+          })),
         },
         center,
       });
@@ -5402,7 +5458,7 @@ app.post(
         res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
         return;
       }
-      if (!canAccessFinanceEntry(req, entry)) {
+      if (!(await canAccessFinanceEntry(req, entry))) {
         res.status(403).json({ error: 'Δεν έχετε πρόσβαση σε αυτή την κίνηση', code: 'FORBIDDEN' });
         return;
       }
@@ -5496,7 +5552,7 @@ app.post(
         res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
         return;
       }
-      if (!canAccessFinanceEntry(req, entry)) {
+      if (!(await canAccessFinanceEntry(req, entry))) {
         res.status(403).json({ error: 'Δεν έχετε πρόσβαση σε αυτή την κίνηση', code: 'FORBIDDEN' });
         return;
       }
@@ -5576,7 +5632,7 @@ app.post('/api/finance/viva/verify', authMiddleware(), async (req: Request, res:
       res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
       return;
     }
-    if (!canAccessFinanceEntry(req, entry)) {
+    if (!(await canAccessFinanceEntry(req, entry))) {
       res.status(403).json({ error: 'Δεν έχετε πρόσβαση σε αυτή την κίνηση', code: 'FORBIDDEN' });
       return;
     }
@@ -5611,6 +5667,10 @@ app.delete('/api/finance/entries/:id', authMiddleware(), async (req: Request, re
     const existing = await dbService.getFinanceEntry(req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Η κίνηση ταμείου δεν βρέθηκε', code: 'ENTRY_NOT_FOUND' });
+      return;
+    }
+    if (req.user?.role !== 'admin' && existing.source?.system === 'platform_billing') {
+      res.status(403).json({ error: 'Τα τιμολόγια πλατφόρμας διαχειρίζονται μόνο από διαχειριστή', code: 'FORBIDDEN' });
       return;
     }
     if (req.user?.role !== 'admin' && existing.doctorId && existing.doctorId !== req.user?.uid) {
@@ -5773,6 +5833,247 @@ app.post('/api/finance/sync', authMiddleware(), async (req: Request, res: Respon
       skipped: false,
       lastSyncAt: mode === 'auto' ? today : undefined,
     });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================================
+// Admin — Τιμολόγηση μονάδων υγείας & κλειδιά Viva πλατφόρμας
+// ============================================================
+
+/** GET /api/admin/billing/services — κατάλογος χρεώσιμων υπηρεσιών */
+app.get('/api/admin/billing/services', authMiddleware(), requireRole('admin'), async (_req: Request, res: Response) => {
+  try {
+    res.json({ services: await listBillingServices() });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/admin/billing/services', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const service = await createBillingService({
+      code: String(req.body?.code || ''),
+      name: String(req.body?.name || ''),
+      description: req.body?.description ? String(req.body.description) : undefined,
+      price: Number(req.body?.price),
+      active: req.body?.active !== false,
+    });
+    res.status(201).json({ service });
+  } catch (error: any) {
+    const message = error?.message || 'Αποτυχία δημιουργίας υπηρεσίας';
+    res.status(error?.code === '23505' ? 409 : 400).json({
+      error: error?.code === '23505' ? 'Υπάρχει ήδη υπηρεσία με αυτόν τον κωδικό' : message,
+    });
+  }
+});
+
+app.put('/api/admin/billing/services/:id', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const service = await updateBillingService(req.params.id, {
+      code: req.body?.code !== undefined ? String(req.body.code) : undefined,
+      name: req.body?.name !== undefined ? String(req.body.name) : undefined,
+      description: req.body?.description !== undefined ? String(req.body.description) : undefined,
+      price: req.body?.price !== undefined ? Number(req.body.price) : undefined,
+      active: req.body?.active !== undefined ? Boolean(req.body.active) : undefined,
+    });
+    if (!service) {
+      res.status(404).json({ error: 'Η υπηρεσία δεν βρέθηκε' });
+      return;
+    }
+    res.json({ service });
+  } catch (error: any) {
+    res.status(error?.code === '23505' ? 409 : 400).json({
+      error: error?.code === '23505' ? 'Υπάρχει ήδη υπηρεσία με αυτόν τον κωδικό' : error?.message || 'Αποτυχία ενημέρωσης',
+    });
+  }
+});
+
+app.delete('/api/admin/billing/services/:id', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const removed = await deleteBillingService(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Η υπηρεσία δεν βρέθηκε' });
+      return;
+    }
+    res.json({ message: 'Η υπηρεσία διαγράφηκε' });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** GET /api/admin/billing/units — μονάδες υγείας με τη ρύθμιση χρέωσής τους */
+app.get('/api/admin/billing/units', authMiddleware(), requireRole('admin'), async (_req: Request, res: Response) => {
+  try {
+    const [units, billings] = await Promise.all([listHealthUnits(), listUnitBillings()]);
+    const byUnit = new Map(billings.map(billing => [billing.unitId, billing]));
+    res.json({
+      units: units.map(unit => ({
+        ...unit,
+        billing:
+          byUnit.get(unit.id) || {
+            unitId: unit.id,
+            unitCode: unit.code,
+            unitName: unit.name,
+            billingMode: 'none',
+            percentageRate: 0.03,
+            serviceIds: [],
+          },
+      })),
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** PUT /api/admin/billing/units/:unitId — αποθήκευση τρόπου χρέωσης μονάδας */
+app.put('/api/admin/billing/units/:unitId', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const billing = await saveUnitBilling(req.params.unitId, {
+      billingMode: req.body?.billingMode,
+      contractStartDate: req.body?.contractStartDate ?? null,
+      percentageRate: req.body?.percentageRate,
+      serviceIds: Array.isArray(req.body?.serviceIds) ? req.body.serviceIds.map(String) : [],
+    });
+    res.json({ billing });
+  } catch (error: any) {
+    res.status(400).json({ error: error?.message || 'Αποτυχία αποθήκευσης' });
+  }
+});
+
+/** GET /api/admin/billing/invoices — ιστορικό τιμολογίων */
+app.get('/api/admin/billing/invoices', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const unitId = String(req.query.unitId || '').trim() || undefined;
+    const period = String(req.query.period || '').trim() || undefined;
+    if (period && !isValidPeriod(period)) {
+      res.status(400).json({ error: 'Μη έγκυρη περίοδος (YYYY-MM)' });
+      return;
+    }
+    res.json({ invoices: await listBillingInvoices({ unitId, period }) });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** GET /api/admin/billing/invoices/:id — τιμολόγιο με πλήρη ανάλυση (για εκτύπωση) */
+app.get('/api/admin/billing/invoices/:id', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const invoice = await getBillingInvoiceById(req.params.id);
+    if (!invoice) {
+      res.status(404).json({ error: 'Το τιμολόγιο δεν βρέθηκε' });
+      return;
+    }
+    res.json({ invoice });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** POST /api/admin/billing/invoices/generate — χειροκίνητη δημιουργία τιμολογίων περιόδου */
+app.post('/api/admin/billing/invoices/generate', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const period = String(req.body?.period || '').trim() || previousPeriod();
+    if (!isValidPeriod(period)) {
+      res.status(400).json({ error: 'Μη έγκυρη περίοδος (YYYY-MM)' });
+      return;
+    }
+    const unitId = String(req.body?.unitId || '').trim() || undefined;
+    const result = await generateMonthlyInvoices({ period, unitId });
+    res.json({
+      ...result,
+      message:
+        result.created.length > 0
+          ? `Δημιουργήθηκαν ${result.created.length} τιμολόγιο(α) για ${period}`
+          : `Δεν δημιουργήθηκε νέο τιμολόγιο για ${period}`,
+    });
+  } catch (error: any) {
+    res.status(400).json({ error: error?.message || 'Αποτυχία τιμολόγησης' });
+  }
+});
+
+const VIVA_SETTING_FIELDS: Array<{
+  field: 'environment' | 'merchantId' | 'clientId' | 'sourceCode';
+  key: string;
+  boot: string;
+}> = [
+  { field: 'environment', key: 'VIVA_ENVIRONMENT', boot: BOOT_VIVA_ENVIRONMENT },
+  { field: 'merchantId', key: 'VIVA_MERCHANT_ID', boot: BOOT_VIVA_MERCHANT_ID },
+  { field: 'clientId', key: 'VIVA_CLIENT_ID', boot: BOOT_VIVA_CLIENT_ID },
+  { field: 'sourceCode', key: 'VIVA_SOURCE_CODE', boot: BOOT_VIVA_SOURCE_CODE },
+];
+
+async function readPlatformVivaSettings() {
+  const config = getGlobalVivaConfig();
+  const [apiKeyDb, clientSecretDb] = await Promise.all([
+    dbService.getSetting('VIVA_API_KEY'),
+    dbService.getSetting('VIVA_CLIENT_SECRET'),
+  ]);
+  return {
+    environment: config.environment,
+    merchantId: config.merchantId,
+    clientId: config.clientId,
+    sourceCode: config.sourceCode,
+    hasApiKey: Boolean(config.apiKey),
+    hasClientSecret: Boolean(config.clientSecret),
+    apiKeyMasked: config.apiKey ? `${config.apiKey.slice(0, 4)}••••${config.apiKey.slice(-4)}` : '',
+    apiKeySource: apiKeyDb ? 'database' : config.apiKey ? 'env' : 'none',
+    clientSecretSource: clientSecretDb ? 'database' : config.clientSecret ? 'env' : 'none',
+  };
+}
+
+/** GET /api/admin/viva/config — κλειδιά Viva της πλατφόρμας (χωρίς αποκάλυψη secrets) */
+app.get('/api/admin/viva/config', authMiddleware(), requireRole('admin'), async (_req: Request, res: Response) => {
+  try {
+    res.json(await readPlatformVivaSettings());
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/** PUT /api/admin/viva/config — αποθήκευση κλειδιών Viva πλατφόρμας */
+app.put('/api/admin/viva/config', authMiddleware(), requireRole('admin'), async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    for (const item of VIVA_SETTING_FIELDS) {
+      if (body[item.field] === undefined) continue;
+      let value = String(body[item.field] ?? '').trim();
+      if (item.field === 'environment') {
+        value = value.toLowerCase();
+        if (value !== '' && value !== 'demo' && value !== 'live') {
+          res.status(400).json({ error: 'Μη έγκυρο περιβάλλον Viva (demo / live)' });
+          return;
+        }
+      }
+      if (value === '') {
+        await dbService.deleteSetting(item.key);
+        process.env[item.key] = item.boot;
+      } else {
+        await dbService.setSetting(item.key, value);
+        process.env[item.key] = value;
+      }
+    }
+
+    const apiKeyInput = body.apiKey !== undefined ? String(body.apiKey).trim() : '';
+    if (apiKeyInput) {
+      await dbService.setSetting('VIVA_API_KEY', apiKeyInput);
+      process.env.VIVA_API_KEY = apiKeyInput;
+    } else if (body.clearApiKey === true) {
+      await dbService.deleteSetting('VIVA_API_KEY');
+      process.env.VIVA_API_KEY = BOOT_VIVA_API_KEY;
+    }
+
+    const secretInput = body.clientSecret !== undefined ? String(body.clientSecret).trim() : '';
+    if (secretInput) {
+      await dbService.setSetting('VIVA_CLIENT_SECRET', secretInput);
+      process.env.VIVA_CLIENT_SECRET = secretInput;
+    } else if (body.clearClientSecret === true) {
+      await dbService.deleteSetting('VIVA_CLIENT_SECRET');
+      process.env.VIVA_CLIENT_SECRET = BOOT_VIVA_CLIENT_SECRET;
+    }
+
+    res.json({ message: 'Τα κλειδιά Viva αποθηκεύτηκαν', ...(await readPlatformVivaSettings()) });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }

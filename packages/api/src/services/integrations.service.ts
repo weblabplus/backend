@@ -29,13 +29,6 @@ import * as net from 'net';
 import { resolveDocumentsConfig } from './documents-sync.service';
 import { getHapioConfig, getProject, listLocations, listResources, listServices } from './hapio.service';
 import {
-  BOOT_VIVA_API_KEY,
-  BOOT_VIVA_CLIENT_ID,
-  BOOT_VIVA_CLIENT_SECRET,
-  BOOT_VIVA_MERCHANT_ID,
-  BOOT_VIVA_SOURCE_CODE,
-} from '../env';
-import {
   getAllVivaConfigs,
   getGlobalVivaConfig,
   getVivaAccessToken,
@@ -821,12 +814,12 @@ async function checkViva(): Promise<IntegrationCheck> {
   const centerConfigs = Math.max(0, configs.length - (globalConfigured ? 1 : 0));
 
   result.config = [
-    { label: 'Περιβάλλον (env)', value: environment === 'live' ? 'live' : 'demo' },
-    { label: 'Client ID', value: BOOT_VIVA_CLIENT_ID ? mask(BOOT_VIVA_CLIENT_ID) : '(κενό)' },
-    { label: 'Client secret', value: BOOT_VIVA_CLIENT_SECRET ? '•••• (ορίστηκε)' : '(κενό)' },
-    { label: 'Merchant ID', value: BOOT_VIVA_MERCHANT_ID ? mask(BOOT_VIVA_MERCHANT_ID) : '(κενό)' },
-    { label: 'API key', value: BOOT_VIVA_API_KEY ? mask(BOOT_VIVA_API_KEY) : '(κενό)' },
-    { label: 'Source code', value: BOOT_VIVA_SOURCE_CODE || '(default)' },
+    { label: 'Περιβάλλον', value: environment === 'live' ? 'live' : 'demo' },
+    { label: 'Client ID', value: globalConfig.clientId ? mask(globalConfig.clientId) : '(κενό)' },
+    { label: 'Client secret', value: globalConfig.clientSecret ? '•••• (ορίστηκε)' : '(κενό)' },
+    { label: 'Merchant ID', value: globalConfig.merchantId ? mask(globalConfig.merchantId) : '(κενό)' },
+    { label: 'API key', value: globalConfig.apiKey ? mask(globalConfig.apiKey) : '(κενό)' },
+    { label: 'Source code', value: globalConfig.sourceCode || '(default)' },
     { label: 'Κέντρα με δικά τους κλειδιά', value: String(centerConfigs) },
     { label: 'Webhook', value: configs.length > 0 ? 'έτοιμο' : '(κενό)' },
     { label: 'Ελάχιστο ποσό', value: `${VIVA_MIN_AMOUNT.toFixed(2)} €` },
